@@ -2,7 +2,8 @@ import adapter from '@sveltejs/adapter-static';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vite';
 
-const backend = 'http://127.0.0.1:8765';
+const env = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process?.env;
+const backend = env?.YTP_BACKEND || 'http://127.0.0.1:8765';
 
 export default defineConfig({
   plugins: [
