@@ -1,16 +1,20 @@
 <script lang="ts">
-  import { goto } from '$app/navigation';
+  import { beforeNavigate, goto } from '$app/navigation';
   import { page } from '$app/state';
   import { api, ApiError, errorText, type PreviewInfo } from '#lib/api.ts';
   import { can } from '#lib/auth.ts';
   import { ProjectHistory } from '#lib/history.ts';
   import { mixOf, projectDuration, toTimelineTracks, type Effect, type Place, type Project, type ProjectClip, type ProjectMeta, type StoredProject } from '#lib/project.ts';
+  import { persisted } from '#lib/store.ts';
+  import { MIN_CLIP, canSplitClip, gapAround, mediaClipFor, nextClipId, roomAt, splitClipAt } from '#lib/studio.ts';
   import { type Track, type TrackKind } from '#lib/timeline.ts';
-  import { selectedVoice } from '#lib/voice.ts';
+  import type { MediaAsset } from '#lib/types.ts';
+  import { corpora, selectedVoice } from '#lib/voice.ts';
   import { jobEvents, subscribeTopic } from '#lib/ws.ts';
   import TopBar from '#lib/components/TopBar.svelte';
   import VoiceSelect from '#lib/components/VoiceSelect.svelte';
   import EffectsPanel from '#lib/components/studio/EffectsPanel.svelte';
+  import MediaPickerDialog from '#lib/components/studio/MediaPickerDialog.svelte';
   import PreviewPane from '#lib/components/studio/PreviewPane.svelte';
   import StartPrompt from '#lib/components/studio/StartPrompt.svelte';
   import Timeline from '#lib/components/timeline/Timeline.svelte';
@@ -46,6 +50,8 @@
   // The clip whose effects the panel edits: its track and clip ids.
   let selectedClip = $state<{ track: string; clip: string } | null>(null);
   let sharing = $state(false);
+  let pickingMedia = $state(false);
+  let mediaAssets = $state<MediaAsset[]>([]);
   let note = $state('');
   let noteIsError = $state(false);
   let lastPreview = $state('');
@@ -57,6 +63,12 @@
   // exactly like the clip's timing fields.
   let trackNameDraft = $state('');
   let trackVolumeDraft = $state<string | number>('');
+
+  const autosave = persisted<boolean>('ytp-studio-autosave', false);
+  let saving = $state(false);
+  let editSeq = 0;
+  let editTick = $state(0);
+  let autosaveFailedSeq = -1;
 
   // Renaming happens in place: the subbar turns the name into a field the
   // visitor types, and only the new name is posted (crates/ytp-server/src/
@@ -75,11 +87,17 @@
     undoable = false;
     redoable = false;
     dirty = false;
+    saving = false;
+    editSeq = 0;
+    editTick = 0;
+    autosaveFailedSeq = -1;
     loadError = '';
     playhead = 0;
     playing = false;
+    selected = null;
     selectedClip = null;
     sharing = false;
+    pickingMedia = false;
     note = '';
     addNote = '';
     lastPreview = '';
@@ -109,6 +127,27 @@
       .finally(() => {
         if (live) loading = false;
       });
+    return () => {
+      live = false;
+    };
+  });
+
+  // Load uploaded media metadata in the background so the inspector can display
+  // duration/dimensions/codecs and clamp source spans for media clips.
+  $effect(() => {
+    const id = projectId;
+    const canMedia = $can('media.install');
+    if (id === null || !canMedia) {
+      mediaAssets = [];
+      return;
+    }
+    let live = true;
+    api.media
+      .list()
+      .then((l) => {
+        if (live) mediaAssets = l;
+      })
+      .catch(() => {});
     return () => {
       live = false;
     };
@@ -191,28 +230,10 @@
   // shift to fit - so the panel says that instead of pretending to know the
   // length. Only `ytp` is offered: the server expands no other kind yet.
   const GENERATED_PLACEHOLDER = 2;
-  // The shortest clip the Studio writes (crates/ytp-core/src/timeline.rs wants
-  // duration > 0; anything below this is no clip at all).
-  const MIN_CLIP = 0.05;
-  // Why the last "+ generated" click added nothing; shown by the toolbar.
+  // Why the last "+ generated" or "+ media" click added nothing; shown by the toolbar.
   let addNote = $state('');
   // What the next "+ generated" clip should say; cleared once it is added.
   let generatedPrompt = $state('');
-
-  // The room a clip added at `at` has on a track: up to the start of the next
-  // clip that begins at or after it (Infinity when there is none), or null when
-  // `at` is inside a clip, where there is no room at all. The renderer refuses
-  // same-track overlaps (crates/ytp-render/src/sequence.rs) but validate() does
-  // not, so the placeholder has to fit this gap: the longer real length only
-  // shifts clips that start later.
-  function roomAt(clips: ProjectClip[], at: number): number | null {
-    let room = Infinity;
-    for (const c of clips) {
-      if (at > c.start && at < c.start + c.duration) return null;
-      if (c.start >= at) room = Math.min(room, c.start - at);
-    }
-    return room;
-  }
 
   function addGeneratedClip() {
     const track = videoTrack;
@@ -224,11 +245,7 @@
       addNote = 'no room for a new clip here';
       return;
     }
-    const used = new Set(project.tracks.flatMap((t) => t.clips.map((c) => c.id)));
-    // The id style plans use (crates/ytp-splice/src/project.rs: `c{i}`), first free.
-    let n = 0;
-    while (used.has(`c${n}`)) n += 1;
-    const id = `c${n}`;
+    const id = nextClipId(project);
     addNote = '';
     track.clips.push({
       id,
@@ -240,6 +257,23 @@
     generatedPrompt = '';
     selected = track.id;
     selectedClip = { track: track.id, clip: id };
+    dirty = true;
+    record();
+  }
+
+  function addMediaClip(asset: MediaAsset, placement: 'playhead' | 'end') {
+    if (!project || !canWrite || !selectedTrack) return;
+    const id = nextClipId(project);
+    const clip = mediaClipFor(asset, selectedTrack.clips, playhead, id, placement);
+    if (!clip) {
+      addNote = 'no room for a new clip here';
+      return;
+    }
+    addNote = '';
+    selectedTrack.clips.push(clip);
+    selected = selectedTrack.id;
+    selectedClip = { track: selectedTrack.id, clip: id };
+    pickingMedia = false;
     dirty = true;
     record();
   }
@@ -257,6 +291,14 @@
     const track = project.tracks.find((t) => t.id === s.track);
     return track?.clips.find((c) => c.id === s.clip) ?? null;
   });
+
+  const selectedMediaAsset = $derived.by(() => {
+    if (!selection || selection.source.type !== 'media') return null;
+    const assetId = selection.source.asset;
+    return mediaAssets.find((a) => a.id === assetId) ?? null;
+  });
+
+  const splitCheck = $derived(canSplitClip(selection, playhead));
 
   // Keep the timing drafts in step with the selected clip: a drag, an undo or
   // opening another project changes start/duration too. Typing does not touch
@@ -306,20 +348,66 @@
     record();
   }
 
-  // The whole source of a generated clip is its prompt and seed: the panel has
-  // already clamped both to what the server accepts (4000 characters, a seed of
-  // at most 64 printable bytes), so this only stores them. The source object is
-  // replaced, as `setEffects` replaces the effects array, and one snapshot is
-  // taken per committed edit.
-  function setGenerated(field: 'prompt' | 'seed', value: string) {
+  // The whole source of a generated clip is its prompt, seed and optional corpus:
+  // the panel has clamped prompt/seed to what the server accepts, and empty corpus
+  // maps to `undefined` so the project's default corpus is used.
+  function setGenerated(field: 'prompt' | 'seed' | 'corpus', value: string) {
     if (!project || !selectedClip) return;
     const { track: trackId, clip: clipId } = selectedClip;
     const track = project.tracks.find((t) => t.id === trackId);
     const clip = track?.clips.find((c) => c.id === clipId);
     if (!clip || clip.source.type !== 'generated') return;
     const source = clip.source;
-    if (source[field] === value) return;
-    clip.source = field === 'prompt' ? { ...source, prompt: value } : { ...source, seed: value };
+    if (field === 'corpus') {
+      const next = value || undefined;
+      if (source.corpus === next) return;
+      clip.source = { ...source, corpus: next };
+    } else {
+      if (source[field] === value) return;
+      clip.source = field === 'prompt' ? { ...source, prompt: value } : { ...source, seed: value };
+    }
+    dirty = true;
+    record();
+  }
+
+  function toggleCaptions() {
+    if (!project || !canWrite) return;
+    project.captions = !project.captions;
+    dirty = true;
+    record();
+  }
+
+  function setLabel(label: string | undefined) {
+    if (!project || !selectedClip || !canWrite) return;
+    const { track: trackId, clip: clipId } = selectedClip;
+    const track = project.tracks.find((t) => t.id === trackId);
+    const clip = track?.clips.find((c) => c.id === clipId);
+    if (!clip) return;
+    clip.label = label;
+    dirty = true;
+    record();
+  }
+
+  function setCaption(text: string | undefined) {
+    if (!project || !selectedClip || !canWrite) return;
+    const { track: trackId, clip: clipId } = selectedClip;
+    const track = project.tracks.find((t) => t.id === trackId);
+    const clip = track?.clips.find((c) => c.id === clipId);
+    if (!clip) return;
+    // Clear per-word timings whenever the author edits caption text so the
+    // renderer uses `subtitle` rather than stale `subtitle_words`.
+    clip.caption = text ? { text, words: [] } : undefined;
+    dirty = true;
+    record();
+  }
+
+  function setSourceSpan(in_: number, out: number) {
+    if (!project || !selectedClip || !canWrite) return;
+    const { track: trackId, clip: clipId } = selectedClip;
+    const track = project.tracks.find((t) => t.id === trackId);
+    const clip = track?.clips.find((c) => c.id === clipId);
+    if (!clip || (clip.source.type !== 'media' && clip.source.type !== 'corpus_clip')) return;
+    clip.source = { ...clip.source, in: in_, out };
     dirty = true;
     record();
   }
@@ -361,24 +449,6 @@
 
   const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
 
-  // The room the selected clip has on its own track between its neighbours,
-  // mirroring the Timeline's `room()`: `lo` is the end of the last clip that
-  // ends before `start`, `hi` the start of the first that begins at or after
-  // `end` (Infinity when there is none), so a numeric edit can never make two
-  // clips on one track overlap - the renderer refuses those.
-  function gapAround(track: { clips: ProjectClip[] }, clipId: string, start: number, end: number): { lo: number; hi: number } {
-    let lo = 0;
-    let hi = Infinity;
-    for (const o of track.clips) {
-      if (o.id === clipId) continue;
-      const oEnd = o.start + o.duration;
-      if (oEnd <= start + 1e-9) lo = Math.max(lo, oEnd);
-      else if (o.start >= end - 1e-9) hi = Math.min(hi, o.start);
-    }
-    lo = Math.max(0, lo);
-    return { lo, hi: Math.max(lo, hi) };
-  }
-
   // Commit a typed start or length: clamped to the gap on its track, then one
   // undo snapshot per committed change. The draft is written back from the
   // model so a clamped (or rejected) value never stays on screen as a lie.
@@ -398,7 +468,7 @@
     }
     let changed = false;
     if (field === 'start') {
-      const g = gapAround(track, clip.id, clip.start, clip.start + clip.duration);
+      const g = gapAround(track.clips, clip.id, clip.start, clip.start + clip.duration);
       const hi = g.hi === Infinity ? Math.max(g.lo, n) : Math.max(g.lo, g.hi - clip.duration);
       const start = clamp(n, g.lo, hi);
       if (start !== clip.start) {
@@ -406,7 +476,7 @@
         changed = true;
       }
     } else {
-      const g = gapAround(track, clip.id, clip.start, clip.start + clip.duration);
+      const g = gapAround(track.clips, clip.id, clip.start, clip.start + clip.duration);
       const max = g.hi === Infinity ? Math.max(MIN_CLIP, n) : Math.max(MIN_CLIP, g.hi - clip.start);
       const duration = clamp(n, MIN_CLIP, max);
       if (duration !== clip.duration) {
@@ -448,10 +518,7 @@
     if (!track) return;
     const clip = track.clips.find((c) => c.id === s.clip);
     if (!clip) return;
-    const used = new Set(project.tracks.flatMap((t) => t.clips.map((c) => c.id)));
-    let n = 0;
-    while (used.has(`c${n}`)) n += 1;
-    const id = `c${n}`;
+    const id = nextClipId(project);
     const start = track.clips.reduce((m, c) => Math.max(m, c.start + c.duration), 0);
     const copy = structuredClone($state.snapshot(clip)) as ProjectClip;
     copy.id = id;
@@ -459,6 +526,27 @@
     track.clips.push(copy);
     selected = track.id;
     selectedClip = { track: track.id, clip: id };
+    dirty = true;
+    record();
+  }
+
+  function splitClip() {
+    if (!project || !selection || !selectedClip || !canWrite) return;
+    const s = selectedClip;
+    const track = project.tracks.find((t) => t.id === s.track);
+    if (!track) return;
+    const i = track.clips.findIndex((c) => c.id === s.clip);
+    if (i < 0) return;
+    const snap = $state.snapshot(track.clips[i]) as ProjectClip;
+    const res = splitClipAt(snap, playhead, nextClipId(project));
+    if (!res) {
+      note = splitCheck.ok ? 'cannot split clip here' : splitCheck.reason;
+      noteIsError = true;
+      return;
+    }
+    track.clips.splice(i, 1, res.left, res.right);
+    selected = track.id;
+    selectedClip = { track: track.id, clip: res.right.id };
     dirty = true;
     record();
   }
@@ -483,6 +571,7 @@
     clip.start = s;
     clip.duration = d;
     dirty = true;
+    touch();
     movePending = true;
     if (moveTimer !== undefined) clearTimeout(moveTimer);
     moveTimer = setTimeout(() => {
@@ -503,6 +592,7 @@
     if (!project || !history) return;
     history.replace($state.snapshot(project) as Project);
     syncHistory();
+    touch();
   }
 
   // The drag ended: drop the pending timer and leave one snapshot holding the
@@ -603,6 +693,11 @@
     record();
   }
 
+  function touch() {
+    editSeq += 1;
+    editTick += 1;
+  }
+
   // Mirror the history edges into reactive flags so the toolbar can react.
   function syncHistory() {
     undoable = history?.canUndo() ?? false;
@@ -614,6 +709,7 @@
     if (!project) return;
     history?.apply($state.snapshot(project) as Project);
     syncHistory();
+    touch();
   }
 
   function undo() {
@@ -624,6 +720,7 @@
     project = p;
     dirty = true;
     syncHistory();
+    touch();
   }
 
   function redo() {
@@ -634,20 +731,26 @@
     project = p;
     dirty = true;
     syncHistory();
+    touch();
   }
 
-  // Undo/redo keys while a project is open; the listener goes away with the
-  // page (or when another project is opened). Typing fields keep their own
-  // Ctrl+Z.
+  // Undo/redo/save keys while a project is open; the listener goes away with
+  // the page (or when another project is opened). Ctrl+S works even inside
+  // input fields; typing fields keep their own Ctrl+Z.
   $effect(() => {
     if (!project) return;
     function onKey(e: KeyboardEvent) {
       if (!project || !history || e.isComposing) return;
+      const key = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && key === 's') {
+        e.preventDefault();
+        if (canWrite && dirty && !saving) void saveProject();
+        return;
+      }
       const t = e.target as HTMLElement | null;
       const tag = t?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t?.isContentEditable) return;
       if (!(e.ctrlKey || e.metaKey)) return;
-      const key = e.key.toLowerCase();
       if (key === 'arrowup' || key === 'arrowdown') {
         const to = key === 'arrowup' ? upTrack : downTrack;
         if (!to) return;
@@ -663,6 +766,38 @@
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
+  });
+
+  // Warn before closing or reloading the tab with unsaved changes.
+  $effect(() => {
+    if (!project || !dirty || !canWrite) return;
+    function onBeforeUnload(e: BeforeUnloadEvent) {
+      e.preventDefault();
+    }
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  });
+
+  // Warn before client-side navigation away from unsaved edits.
+  beforeNavigate(({ to, type, cancel }) => {
+    if (!project || !dirty || !canWrite || type === 'leave') return;
+    const nextId = to?.url ? Number(to.url.searchParams.get('project')) : NaN;
+    if (to?.url.pathname === '/' && Number.isInteger(nextId) && nextId === projectId) return;
+    if (!confirm('You have unsaved changes. Leave without saving?')) cancel();
+  });
+
+  // Debounced autosave when enabled: waits 2.5 s after the latest edit (or
+  // settled drag) and does not retry-storm on the same failed edit sequence.
+  $effect(() => {
+    if (!$autosave || !dirty || !project || !stored || !canWrite || saving || projectBusy) return;
+    const seq = editTick;
+    if (editSeq === autosaveFailedSeq) return;
+    const t = setTimeout(() => {
+      if (!movePending && dirty && !saving && editSeq === seq) {
+        void saveProject({ quiet: true });
+      }
+    }, 2500);
+    return () => clearTimeout(t);
   });
 
   // What the preview windows are made of: changes when the project, its
@@ -685,19 +820,35 @@
     return `last window ${(i.ms / 1000).toFixed(2)} s${i.cache === 'hit' ? ' (cached)' : ''}`;
   }
 
-  async function saveProject() {
-    if (!project || !stored) return;
-    note = '';
-    noteIsError = false;
+  async function saveProject(opts?: { quiet?: boolean }) {
+    if (!project || !stored || saving) return;
+    const saveId = stored.id;
+    const seqAtStart = editSeq;
+    saving = true;
+    if (!opts?.quiet) {
+      note = '';
+      noteIsError = false;
+    }
     try {
-      const r = await api.projects.update(stored.id, { project: $state.snapshot(project) as Project, revision: stored.revision });
+      const r = await api.projects.update(saveId, { project: $state.snapshot(project) as Project, revision: stored.revision });
+      if (stored?.id !== saveId) return;
       stored = r;
-      project = r.project;
-      dirty = false;
-      note = 'saved';
+      if (editSeq === seqAtStart) {
+        project = r.project;
+        dirty = false;
+        note = opts?.quiet ? 'autosaved' : 'saved';
+        noteIsError = false;
+      } else {
+        note = 'saved earlier edits';
+        noteIsError = false;
+      }
+      autosaveFailedSeq = -1;
     } catch (e) {
+      autosaveFailedSeq = seqAtStart;
       note = errorText(e);
       noteIsError = true;
+    } finally {
+      saving = false;
     }
   }
 
@@ -744,6 +895,7 @@
     noteIsError = false;
     try {
       await api.projects.remove(stored.id);
+      dirty = false;
       await goto('/');
     } catch (err) {
       note = errorText(err);
@@ -763,11 +915,19 @@
   let exporting = $state(false);
   async function renderVideo() {
     if (!stored) return;
+    if (saving) {
+      note = 'save in progress — try again in a moment';
+      noteIsError = false;
+      return;
+    }
     note = '';
     noteIsError = false;
     exporting = false;
     try {
-      if (dirty) await saveProject();
+      if (dirty) {
+        await saveProject();
+        if (dirty) return;
+      }
       const r = await api.projects.render(stored.id);
       renderJob = r.job_id;
       renderState = 'queued';
@@ -850,7 +1010,8 @@
   {/if}
   {#if project && canWrite}<button type="button" disabled={!undoable} title="Undo (Ctrl+Z)" onclick={undo}>undo</button>{/if}
   {#if project && canWrite}<button type="button" disabled={!redoable} title="Redo (Ctrl+Shift+Z)" onclick={redo}>redo</button>{/if}
-  {#if project && canWrite}<button type="button" disabled={!dirty} onclick={saveProject}>save</button>{/if}
+  {#if project && canWrite}<button type="button" class:on={$autosave} aria-pressed={$autosave} title="Automatically save changes after a pause" onclick={() => ($autosave = !$autosave)}>autosave: {$autosave ? 'on' : 'off'}</button>{/if}
+  {#if project && canWrite}<button type="button" disabled={!dirty || saving} title="Save project (Ctrl+S)" onclick={() => saveProject()}>{saving ? 'saving…' : 'save'}</button>{/if}
   {#if stored && stored.access === 'owner' && $can('project.share')}<button type="button" onclick={() => (sharing = true)}>share</button>{/if}
   {#if project && $can('export.render')}<button type="button" class="primary" disabled={renderActive} onclick={renderVideo}>render video</button>{/if}
 </div>
@@ -884,8 +1045,14 @@
           <button type="button" disabled={!canWrite || !videoTrack}
                   title={!canWrite ? 'Read-only access' : videoTrack ? 'A generated clip: the placeholder is clamped to the gap before the next clip; the real length is decided when it renders' : 'Select a video track first'}
                   onclick={addGeneratedClip}>+ generated</button>
+          <button type="button" disabled={!canWrite || !selectedTrack || !$can('media.install')}
+                  title={!$can('media.install') ? 'Requires media.install permission' : !canWrite ? 'Read-only access' : selectedTrack ? 'Add an uploaded video or audio clip to the selected track' : 'Select a track first'}
+                  onclick={() => (pickingMedia = true)}>+ media</button>
           {#if addNote}<span class="note" role="status">{addNote}</span>{/if}
         </span>
+        <button type="button" class:on={project.captions} aria-pressed={project.captions}
+                disabled={!canWrite} title="Burn clip captions into renders and previews"
+                onclick={toggleCaptions}>captions: {project.captions ? 'on' : 'off'}</button>
       </div>
       <Timeline {tracks} {duration} {selected} selectedClip={selectedClip?.clip ?? null} bind:playhead
                 onselect={(id) => { selected = id; if (selectedClip && selectedClip.track !== id) selectedClip = null; }}
@@ -947,10 +1114,26 @@
                   onclick={deleteClip}>delete clip</button>
           <button type="button" disabled={!canWrite} title="Copy this clip to the end of its track"
                   onclick={duplicateClip}>duplicate</button>
+          <button type="button" disabled={!canWrite || !splitCheck.ok}
+                  title={splitCheck.ok ? 'Split this clip at the playhead' : splitCheck.reason}
+                  onclick={splitClip}>split</button>
         </span>
         <span class="meta">a clip may overlap one on its new track; that renders as picture-in-picture</span>
       </div>
-      <EffectsPanel clip={selection} editable={canWrite} onchange={setEffects} onplace={setPlace} ongenerated={setGenerated} />
+      <EffectsPanel
+        clip={selection}
+        editable={canWrite}
+        corpora={$corpora.map((c) => c.name)}
+        projectCorpus={project.corpus}
+        captionsOn={project.captions}
+        mediaAsset={selectedMediaAsset}
+        onchange={setEffects}
+        onplace={setPlace}
+        ongenerated={setGenerated}
+        onlabel={setLabel}
+        oncaption={setCaption}
+        onsourcespan={setSourceSpan}
+      />
     {:else}
       <p class="meta">Select a clip in the timeline to edit its effects.</p>
     {/if}
@@ -999,12 +1182,26 @@
     <ShareDialog projectId={stored.id} onclose={() => (sharing = false)} />
   {/if}
 
+  {#if pickingMedia && selectedTrack}
+    {@const r = roomAt(selectedTrack.clips, Math.max(0, playhead))}
+    <MediaPickerDialog
+      trackKind={selectedTrack.kind}
+      trackName={selectedTrack.name || selectedTrack.id}
+      hasRoomAtPlayhead={r !== null && r >= MIN_CLIP}
+      {playhead}
+      onpick={addMediaClip}
+      onloaded={(l) => (mediaAssets = l)}
+      onclose={() => (pickingMedia = false)}
+    />
+  {/if}
+
   {#if exporting && renderJob}
     <ExportDialog job_id={renderJob} onclose={() => (exporting = false)} />
   {/if}
 </div>
 
 <style>
+  button.on { color: var(--yellow); border-color: var(--yellow); }
   .subbar .name { font-size: .8rem; font-weight: 500; }
   .rename { display: inline-flex; align-items: center; gap: .3rem; }
   .rename input { max-width: 14rem; }

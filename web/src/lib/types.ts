@@ -13,6 +13,7 @@ export type Permission =
   | 'corpus.edit'
   | 'corpus.install'
   | 'corpus.delete'
+  | 'media.install'
   | 'jobs.view_all'
   | 'jobs.cancel_any'
   | 'users.manage'
@@ -34,6 +35,7 @@ export const ALL_PERMISSIONS: Permission[] = [
   'corpus.edit',
   'corpus.install',
   'corpus.delete',
+  'media.install',
   'jobs.view_all',
   'jobs.cancel_any',
   'users.manage',

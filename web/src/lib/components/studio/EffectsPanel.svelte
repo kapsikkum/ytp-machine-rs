@@ -1,5 +1,7 @@
 <script lang="ts">
   import { clipLabel, hasPicture, type Effect, type Place, type ProjectClip } from '#lib/project.ts';
+  import { clampSourceSpan, cleanCaptionText, cleanLabel, moveEffect } from '#lib/studio.ts';
+  import type { MediaAsset } from '#lib/types.ts';
 
   // Effects of the selected clip (crates/ytp-core/src/timeline.rs, `Effect`).
   // The panel never invents a name the server would reject: the glitch list is
@@ -8,17 +10,34 @@
   let {
     clip,
     editable = true,
+    corpora = [],
+    projectCorpus = '',
+    captionsOn = false,
+    mediaAsset = null,
     onchange,
     onplace,
-    ongenerated
+    ongenerated,
+    onlabel,
+    oncaption,
+    onsourcespan
   }: {
     clip: ProjectClip;
     editable?: boolean;
+    corpora?: string[];
+    projectCorpus?: string;
+    captionsOn?: boolean;
+    mediaAsset?: MediaAsset | null;
     onchange: (effects: Effect[]) => void;
     /** Sets or clears the clip's picture box; omitted = the block is read-only-ish. */
     onplace?: (place: Place | undefined) => void;
-    /** Sets a generated clip's prompt or seed; omitted = the block is read-only-ish. */
-    ongenerated?: (field: 'prompt' | 'seed', value: string) => void;
+    /** Sets a generated clip's prompt, seed or corpus; omitted = the block is read-only-ish. */
+    ongenerated?: (field: 'prompt' | 'seed' | 'corpus', value: string) => void;
+    /** Sets or clears the clip's label. */
+    onlabel?: (label: string | undefined) => void;
+    /** Sets or clears the clip's caption text. */
+    oncaption?: (text: string | undefined) => void;
+    /** Sets the source in/out span (seconds) for media or corpus clips. */
+    onsourcespan?: (in_: number, out: number) => void;
   } = $props();
 
   type Numeric = 'speed' | 'stretch' | 'pitch' | 'volume' | 'fade_in' | 'fade_out' | 'pause';
@@ -73,11 +92,33 @@
   }
 
   let warn = $state('');
+  let labelDraft = $state('');
+  let captionDraft = $state('');
+  let inDraft = $state('');
+  let outDraft = $state('');
 
   // A different clip starts with a clean warning line.
   $effect(() => {
     clip.id;
     warn = '';
+  });
+
+  // Keep clip metadata/source drafts in sync with external updates (undo, redo, split).
+  $effect(() => {
+    labelDraft = clip.label ?? '';
+    captionDraft = clip.caption?.text ?? '';
+    if (clip.source.type === 'media' || clip.source.type === 'corpus_clip') {
+      inDraft = clip.source.in.toFixed(3);
+      outDraft = clip.source.out.toFixed(3);
+    }
+  });
+
+  const corpusOptions = $derived.by(() => {
+    const list = corpora.slice();
+    if (clip.source.type === 'generated' && clip.source.corpus && !list.includes(clip.source.corpus)) {
+      list.push(clip.source.corpus);
+    }
+    return list;
   });
 
   const addable = $derived.by(() => {
@@ -216,6 +257,86 @@
     onchange(next);
   }
 
+  function reorder(index: number, dir: -1 | 1) {
+    if (!editable) return;
+    const next = moveEffect(clip.effects, index, dir);
+    if (!next) return;
+    warn = '';
+    onchange(next);
+  }
+
+  function commitLabel() {
+    if (!editable || !onlabel) return;
+    warn = '';
+    const cleaned = cleanLabel(labelDraft);
+    labelDraft = cleaned ?? '';
+    if (cleaned !== (clip.label || undefined)) onlabel(cleaned);
+  }
+
+  function clearLabel() {
+    if (!editable || !onlabel) return;
+    warn = '';
+    labelDraft = '';
+    if (clip.label !== undefined) onlabel(undefined);
+  }
+
+  function commitCaption() {
+    if (!editable || !oncaption) return;
+    warn = '';
+    const cleaned = cleanCaptionText(captionDraft);
+    captionDraft = cleaned ?? '';
+    if (cleaned !== (clip.caption?.text || undefined)) oncaption(cleaned);
+  }
+
+  function clearCaption() {
+    if (!editable || !oncaption) return;
+    warn = '';
+    captionDraft = '';
+    if (clip.caption !== undefined) oncaption(undefined);
+  }
+
+  function commitSourceSpan() {
+    if (!editable || !onsourcespan) return;
+    const s = clip.source;
+    if (s.type !== 'media' && s.type !== 'corpus_clip') return;
+    const inNum = Number(inDraft);
+    const outNum = Number(outDraft);
+    const maxDur = s.type === 'media' ? mediaAsset?.duration : undefined;
+    const span = clampSourceSpan(inNum, outNum, maxDur);
+    if (!span) {
+      warn = 'source in/out must be valid numbers with in < out';
+      inDraft = s.in.toFixed(3);
+      outDraft = s.out.toFixed(3);
+      return;
+    }
+    warn =
+      Math.abs(span.in - inNum) > 1e-6 || Math.abs(span.out - outNum) > 1e-6
+        ? `source span clamped to ${span.in.toFixed(3)} – ${span.out.toFixed(3)} s`
+        : '';
+    inDraft = span.in.toFixed(3);
+    outDraft = span.out.toFixed(3);
+    if (Math.abs(span.in - s.in) > 1e-6 || Math.abs(span.out - s.out) > 1e-6) {
+      onsourcespan(span.in, span.out);
+    }
+  }
+
+  function sourceSummary(): string {
+    const s = clip.source;
+    if (s.type === 'media') {
+      if (!mediaAsset) return `asset ${s.asset}`;
+      const bits: string[] = [mediaAsset.name];
+      if (mediaAsset.duration !== undefined) bits.push(`${mediaAsset.duration.toFixed(1)} s`);
+      if (mediaAsset.width && mediaAsset.height) bits.push(`${mediaAsset.width}×${mediaAsset.height}`);
+      const codecs = [mediaAsset.video_codec, mediaAsset.audio_codec].filter(Boolean).join(' + ');
+      if (codecs) bits.push(codecs);
+      return bits.join(', ');
+    }
+    if (s.type === 'corpus_clip') {
+      return [s.corpus, s.word ?? s.file ?? (s.clip_id !== undefined ? `clip ${s.clip_id}` : '')].filter(Boolean).join(' · ');
+    }
+    return '';
+  }
+
   // The server's limits for a generated clip (crates/ytp-core/src/timeline.rs):
   // a prompt of at most 4000 characters, and a seed of at most 64 bytes with no
   // control characters. The prompt's maxlength is in code units, the seed's is
@@ -249,6 +370,65 @@
     <p class="warn" role="alert">{warn}</p>
   {/if}
 
+  {#if onlabel || (hasPicture(clip) && oncaption) || ((clip.source.type === 'media' || clip.source.type === 'corpus_clip') && onsourcespan)}
+    <div class="place">
+      {#if onlabel}
+        <div class="group">
+          <span class="glabel">label</span>
+          <div class="inline-edit">
+            <input type="text" maxlength="200" bind:value={labelDraft} disabled={!editable}
+                   aria-label="Clip label" placeholder="optional timeline label"
+                   onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitLabel(); } }} />
+            <button type="button" disabled={!editable} onclick={commitLabel}>set</button>
+            {#if clip.label}
+              <button type="button" disabled={!editable} onclick={clearLabel}>clear</button>
+            {/if}
+          </div>
+        </div>
+      {/if}
+      {#if hasPicture(clip) && oncaption}
+        <div class="group">
+          <span class="glabel">caption</span>
+          <div class="cap-col">
+            <div class="inline-edit">
+              <input type="text" maxlength="400" bind:value={captionDraft} disabled={!editable}
+                     aria-label="Clip caption" placeholder="words burned into this clip"
+                     onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitCaption(); } }} />
+              <button type="button" disabled={!editable} onclick={commitCaption}>set</button>
+              {#if clip.caption?.text}
+                <button type="button" disabled={!editable} onclick={clearCaption}>clear</button>
+              {/if}
+            </div>
+            {#if !captionsOn}
+              <p class="hint">project captions are off — enable captions in the toolbar to burn them into renders</p>
+            {/if}
+          </div>
+        </div>
+      {/if}
+      {#if (clip.source.type === 'media' || clip.source.type === 'corpus_clip') && onsourcespan}
+        <div class="group">
+          <span class="glabel">source</span>
+          <div class="cap-col">
+            <span class="src-info">{sourceSummary()}</span>
+            <div class="span-edit">
+              <label>in
+                <input type="number" min="0" step="0.01" bind:value={inDraft} disabled={!editable}
+                       aria-label="Source in, seconds"
+                       onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitSourceSpan(); } }} />
+              </label>
+              <label>out
+                <input type="number" min="0" step="0.01" bind:value={outDraft} disabled={!editable}
+                       aria-label="Source out, seconds"
+                       onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitSourceSpan(); } }} />
+              </label>
+              <button type="button" disabled={!editable} onclick={commitSourceSpan}>set</button>
+            </div>
+          </div>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
   {#if clip.source.type === 'generated'}
     {@const g = clip.source}
     <div class="place">
@@ -265,6 +445,18 @@
                aria-label="Seed of the generated clip" placeholder="empty = a new seed each time"
                value={g.seed}
                onchange={(ev) => generated('seed', ev.currentTarget.value, ev.currentTarget)} />
+      </div>
+      <div class="group">
+        <span class="glabel">corpus</span>
+        <select disabled={!editable || !ongenerated}
+                aria-label="Corpus of the generated clip"
+                value={g.corpus ?? ''}
+                onchange={(ev) => ongenerated?.('corpus', ev.currentTarget.value)}>
+          <option value="">project default ({projectCorpus || 'none'})</option>
+          {#each corpusOptions as c (c)}
+            <option value={c}>{c}</option>
+          {/each}
+        </select>
       </div>
       <p class="hint">the length is decided when it renders; later clips shift to fit</p>
       <p class="hint">renders from the project's corpus unless a corpus is set</p>
@@ -293,7 +485,11 @@
             <span class="value flag">no parameter</span>
             <span></span>
           {/if}
-          <button type="button" class="remove" disabled={!editable} onclick={() => remove(i)} aria-label="Remove {label(e)}">remove</button>
+          <span class="row-actions">
+            <button type="button" disabled={!editable || i === 0} onclick={() => reorder(i, -1)} aria-label="Move {label(e)} up" title="Move effect up">↑</button>
+            <button type="button" disabled={!editable || i === clip.effects.length - 1} onclick={() => reorder(i, 1)} aria-label="Move {label(e)} down" title="Move effect down">↓</button>
+            <button type="button" class="remove" disabled={!editable} onclick={() => remove(i)} aria-label="Remove {label(e)}">remove</button>
+          </span>
         </li>
       {/each}
     </ul>
@@ -370,8 +566,18 @@
   .value em { color: var(--dim); font-style: normal; font-size: .7rem; }
   .value.flag { color: var(--dim); }
   .row input { width: 100%; padding: .2rem .45rem; font-size: .76rem; text-align: right; }
-  .remove { font-size: .7rem; padding: .18rem .5rem; justify-self: end; }
+  .row-actions { display: inline-flex; align-items: center; gap: .25rem; justify-self: end; }
+  .row-actions button { font-size: .7rem; padding: .18rem .45rem; }
   .empty { margin: 0; color: var(--dim); font-size: .76rem; }
+
+  .inline-edit { display: flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
+  .inline-edit input { flex: 1; min-width: 10rem; max-width: 24rem; padding: .22rem .45rem; font-size: .76rem; }
+  .inline-edit button, .span-edit button { font-size: .7rem; padding: .2rem .5rem; }
+  .cap-col { display: flex; flex-direction: column; gap: .25rem; }
+  .src-info { font-size: .74rem; color: var(--muted); }
+  .span-edit { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; font-size: .72rem; color: var(--dim); }
+  .span-edit label { display: inline-flex; align-items: center; gap: .3rem; }
+  .span-edit input { width: 5.8rem; padding: .2rem .4rem; font-size: .74rem; text-align: right; }
 
   .adder { display: flex; flex-direction: column; gap: .45rem; border-top: 1px dashed var(--line); padding-top: .65rem; }
   .group { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); align-items: baseline; gap: .6rem; }
