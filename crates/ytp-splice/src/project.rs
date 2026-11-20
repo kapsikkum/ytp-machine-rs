@@ -151,6 +151,7 @@ pub fn project_from_plan(
             label: (!seg.word.is_empty()).then(|| seg.word.clone()),
             caption,
             place: None,
+            note: None,
         });
         t += duration;
     }

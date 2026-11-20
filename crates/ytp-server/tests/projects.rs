@@ -535,6 +535,72 @@ async fn a_song_plan_has_a_track_per_part_and_plays_through_the_song_renderer() 
     assert!(done["duration"].as_f64().unwrap() >= want - 0.1, "{} vs plan {want}", done["duration"]);
 }
 
+#[tokio::test]
+async fn editing_a_synth_song_clips_note_updates_preview_key_and_misses_cache() {
+    let t = TestApp::new().await;
+    let admin = t.setup_admin().await;
+
+    let (ct, body) = multipart(&[("midi", Some("Test Song.mid"), &song_midi())]);
+    let req = with_auth(Request::builder().method(Method::POST).uri("/api/ytpmv/midi").header(header::CONTENT_TYPE, ct), &admin)
+        .body(Body::from(body))
+        .unwrap();
+    let up = t.send(req).await;
+    assert_eq!(up.status, StatusCode::OK, "{:?}", up.body);
+    let midi_id = up.body["midi_id"].as_str().unwrap().to_string();
+
+    let request = json!({
+        "midi_id": midi_id,
+        "parts": [],
+        "options": { "synth": true, "chip": "nes", "max_seconds": 4 }
+    });
+    let r = t.post("/api/ytpmv/plan", &admin, request).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let project = r.body["project"].clone();
+    let tracks = project["tracks"].as_array().unwrap();
+    assert!(!tracks.is_empty());
+    for tr in tracks {
+        for clip in tr["clips"].as_array().unwrap() {
+            let pitch = clip["note"]["pitch"].as_u64().expect("clip.note.pitch populated");
+            let velocity = clip["note"]["velocity"].as_u64().expect("clip.note.velocity populated");
+            assert!(pitch <= 127 && velocity <= 127);
+        }
+    }
+
+    let mut edited_project = project.clone();
+    let c0 = &mut edited_project["tracks"][0]["clips"][0];
+    let orig_pitch = c0["note"]["pitch"].as_u64().unwrap();
+    let orig_vel = c0["note"]["velocity"].as_u64().unwrap();
+    let orig_start = c0["start"].as_f64().unwrap();
+    let orig_dur = c0["duration"].as_f64().unwrap();
+    c0["note"]["pitch"] = json!((orig_pitch + 5) % 120);
+    c0["note"]["velocity"] = json!(if orig_vel == 64 { 100 } else { 64 });
+    c0["start"] = json!(orig_start + 0.05);
+    c0["duration"] = json!(orig_dur + 0.1);
+
+    let key_orig = ytp_server::projects::preview_key(&t.st, &as_project(project.clone()), 1, 0.0, 2.0).await.unwrap();
+    let key_edited = ytp_server::projects::preview_key(&t.st, &as_project(edited_project.clone()), 1, 0.0, 2.0).await.unwrap();
+    assert_ne!(key_orig, key_edited, "note edits must change preview_key");
+
+    if !have_ffmpeg() {
+        eprintln!("ffmpeg is not on PATH; skipping HTTP preview render check");
+        return;
+    }
+
+    let r1 = raw(&t, Method::POST, "/api/preview", &admin, Some(json!({ "project": project, "start": 0.0, "duration": 2.0 }))).await;
+    assert_eq!(r1.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r1.body[..r1.body.len().min(400)]));
+    assert_eq!(r1.headers[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(r1.headers["x-preview-cache"], "miss");
+
+    let r2 = raw(&t, Method::POST, "/api/preview", &admin, Some(json!({ "project": project, "start": 0.0, "duration": 2.0 }))).await;
+    assert_eq!(r2.status, StatusCode::OK);
+    assert_eq!(r2.headers["x-preview-cache"], "hit");
+
+    let r3 = raw(&t, Method::POST, "/api/preview", &admin, Some(json!({ "project": edited_project, "start": 0.0, "duration": 2.0 }))).await;
+    assert_eq!(r3.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r3.body[..r3.body.len().min(400)]));
+    assert_eq!(r3.headers[header::CONTENT_TYPE], "video/mp4");
+    assert_eq!(r3.headers["x-preview-cache"], "miss", "edited note must bypass stale cached preview");
+}
+
 async fn r_project(t: &TestApp, auth: &Auth, id: i64) -> Value {
     t.get(&format!("/api/projects/{id}"), auth).await.body["project"].clone()
 }

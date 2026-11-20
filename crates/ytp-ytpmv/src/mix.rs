@@ -703,6 +703,8 @@ pub struct PlannedNote {
     pub dur: f64,
     /// MIDI note after the part's octave/transpose and the global transpose.
     pub midi: i32,
+    /// Raw MIDI pitch from the song before octave/transpose shifts.
+    pub raw_pitch: u8,
     pub velocity: u8,
     /// Which of the part's takes played it.
     pub take: usize,
@@ -788,6 +790,7 @@ fn plan_notes(part: &Part, s: &PartSettings, takes: &[Arc<Sample>], c: &PlayCtx)
             start: t0,
             dur,
             midi: n.pitch as i32 + shift,
+            raw_pitch: n.pitch,
             velocity: n.velocity,
             take: pick,
             new_hit,

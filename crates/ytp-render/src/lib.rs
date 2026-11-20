@@ -267,6 +267,7 @@ mod tests {
                 label: None,
                 caption: None,
                 place: None,
+                note: None,
             });
             p.tracks.push(t);
         }

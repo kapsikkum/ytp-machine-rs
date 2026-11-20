@@ -423,11 +423,23 @@ pub(crate) async fn run(st: &AppState, id: &str, rec: &JobRecord, quota: Quota, 
             Ok(r) => r,
             Err(e) => return failed(e.to_string()),
         };
+        let midi_id = request["midi_id"].as_str().unwrap_or_default().to_string();
+        let song = {
+            let st2 = st.clone();
+            let owner = stored.meta.owner;
+            match tokio::task::spawn_blocking(move || st2.ytpmv.load_song(owner, &midi_id)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => return failed(e.to_string()),
+                Err(e) => return failed(format!("the renderer crashed: {e}")),
+            }
+        };
+        let opts = Options::from_json(&request["options"], MAX_SECONDS);
+        let edited = Arc::new(ytp_ytpmv::plan::apply_project_notes(&song, &project, opts.speed));
         let mut as_song = rec.clone();
         as_song.owner = stored.meta.owner;
         as_song.voice = request["voice"].as_str().unwrap_or_default().to_string();
         as_song.options = json!({ "midi_id": request["midi_id"], "parts": request["parts"], "options": request["options"] });
-        return crate::ytpmv::run(st, id, &as_song, quota, cancel).await;
+        return crate::ytpmv::run_song(st, id, &as_song, edited, quota, cancel).await;
     }
 
     let locator = match locator(st).await {
@@ -501,7 +513,7 @@ pub async fn preview_key(st: &AppState, p: &Project, owner: i64, start: f64, dur
             if let Some(c) = req["voice"].as_str() {
                 corpora.push(c.to_string());
             }
-            json!({ "song": req, "owner": owner })
+            json!({ "song": req, "owner": owner, "notes": ytp_ytpmv::plan::song_notes_fingerprint(p) })
         }
         Kind::Sequence => {
             let (a, b) = (start, start + duration);
@@ -649,6 +661,7 @@ async fn song_preview(st: &AppState, project: &Project, owner: i64, start: f64, 
         let id = midi_id.clone();
         blocking(move || st2.ytpmv.load_song(owner, &id)).await?
     };
+    let song = ytp_ytpmv::plan::apply_project_notes(&song, project, options.speed);
     let mut banks = Banks::new();
     if !options.synth {
         for name in mix::corpora_of(&parts, &default) {

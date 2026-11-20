@@ -172,6 +172,7 @@ fn video_track(segments_at: &[(&str, f64, f64, f64, f64)], w: &World) -> Track {
             label: None,
             caption: None,
             place: None,
+            note: None,
         });
     }
     let _ = w;
@@ -726,6 +727,7 @@ fn audio_clips_are_mixed_in_full_and_in_preview() {
         label: None,
         caption: None,
         place: None,
+        note: None,
     });
     p.tracks.push(a);
     p.validate().unwrap();
@@ -795,6 +797,7 @@ fn segments_of_a_project_keep_the_clips_own_length() {
         label: None,
         caption: None,
         place: None,
+        note: None,
     });
     p.tracks.push(t);
     let s = segment_of_clip(&p, &p.tracks[0].clips[0], "f.mp4", 1.0, 1.3, 0.0);

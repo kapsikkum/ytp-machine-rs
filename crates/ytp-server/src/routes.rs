@@ -341,6 +341,6 @@ pub fn api(state: &AppState) -> (Router<AppState>, Vec<RouteSpec>) {
         // a generator's plan as a project, and a low-res render of a time window
         .post("/api/ytp/plan", Perm(GenerateYtp), projects::plan_ytp)
         .post("/api/ytpmv/plan", Perm(GenerateYtpmv), projects::plan_ytpmv)
-        .post("/api/preview", Perm(StudioUse), projects::preview)
+        .post_large("/api/preview", Perm(StudioUse), projects::preview, crate::projects::MAX_PROJECT_BYTES + (1 << 20))
         .finish()
 }

@@ -126,6 +126,16 @@ pub struct Clip {
     /// composited over another one; `None` is the renderer's default box.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<Place>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<ClipNote>,
+}
+
+/// Musical note a YTPMV clip plays (raw MIDI pitch and velocity, 0–127).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipNote {
+    pub pitch: u8,
+    #[serde(default = "default_velocity")]
+    pub velocity: u8,
 }
 
 /// A rectangle in the frame, as fractions (0..=1) of its width and height:
@@ -422,6 +432,14 @@ impl Clip {
             }
             place.check()?;
         }
+        if let Some(n) = self.note {
+            if n.pitch > 127 {
+                return Err("a clip note's pitch must be 0-127".into());
+            }
+            if n.velocity > 127 {
+                return Err("a clip note's velocity must be 0-127".into());
+            }
+        }
         if self.effects.len() > 64 {
             return Err("at most 64 effects on a clip".into());
         }
@@ -602,6 +620,7 @@ mod tests {
             label: None,
             caption: None,
             place: None,
+            note: None,
         }
     }
 
@@ -699,6 +718,7 @@ mod tests {
             label: Some("lead".into()),
             caption: None,
             place: None,
+            note: Some(ClipNote { pitch: 60, velocity: 100 }),
         });
         a.clips.push(Clip {
             id: "m".into(),
@@ -709,6 +729,7 @@ mod tests {
             label: None,
             caption: Some(Caption { text: "hi".into(), words: vec![("hi".into(), 0.0, 0.2)] }),
             place: None,
+            note: None,
         });
         a.clips.push(Clip {
             id: "g".into(),
@@ -732,6 +753,7 @@ mod tests {
             label: None,
             caption: None,
             place: None,
+            note: None,
         });
         p.tracks.push(a);
         p.generator = Some(Generator { kind: GeneratorKind::Ytp, request: serde_json::json!({"text": "x"}), seed: "7".into() });
@@ -817,5 +839,31 @@ mod tests {
         assert_eq!(Effect::from_glitch("shake"), Effect::Glitch { name: "shake".into() });
         assert_eq!(Effect::Mirror.glitch_name(), Some("flip"));
         assert_eq!(Effect::Reverse.glitch_name(), None);
+    }
+
+    #[test]
+    fn clip_note_validates_and_roundtrips() {
+        let mut p = project();
+        assert!(!serde_json::to_string(&p).unwrap().contains("\"note\""));
+        p.tracks[0].clips[0].note = Some(ClipNote { pitch: 60, velocity: 96 });
+        p.validate().unwrap();
+        let text = serde_json::to_string(&p).unwrap();
+        assert!(text.contains("\"note\":{\"pitch\":60,\"velocity\":96}"), "{text}");
+        assert_eq!(serde_json::from_str::<Project>(&text).unwrap(), p);
+
+        // Velocity defaults to 100 when omitted in JSON.
+        let json = r#"{"name":"p","tracks":[{"id":"v","kind":"video","clips":[
+            {"id":"c","start":0.0,"duration":0.5,"note":{"pitch":64},
+             "source":{"type":"corpus_clip","corpus":"c","clip_id":1,"in":0.0,"out":0.5}}]}]}"#;
+        let q: Project = serde_json::from_str(json).unwrap();
+        assert_eq!(q.tracks[0].clips[0].note, Some(ClipNote { pitch: 64, velocity: 100 }));
+
+        let mut bad_pitch = project();
+        bad_pitch.tracks[0].clips[0].note = Some(ClipNote { pitch: 128, velocity: 100 });
+        assert!(bad_pitch.validate().unwrap_err().contains("clip note's pitch must be 0-127"));
+
+        let mut bad_vel = project();
+        bad_vel.tracks[0].clips[0].note = Some(ClipNote { pitch: 60, velocity: 128 });
+        assert!(bad_vel.validate().unwrap_err().contains("clip note's velocity must be 0-127"));
     }
 }

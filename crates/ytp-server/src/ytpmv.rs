@@ -296,12 +296,7 @@ fn failed(msg: impl Into<String>) -> Outcome {
 /// Run a queued render: the MIDI file played by the chosen voices, to a video.
 pub(crate) async fn run(st: &AppState, id: &str, rec: &JobRecord, quota: Quota, cancel: Arc<AtomicBool>) -> Outcome {
     let midi_id = rec.options["midi_id"].as_str().unwrap_or_default().to_string();
-    let parts: Vec<Value> = rec.options["parts"].as_array().cloned().unwrap_or_default();
-    let options = rec.options["options"].clone();
-    let default_corpus = rec.voice.clone();
     let owner = rec.owner;
-
-    let svc = &st.ytpmv;
     let song = {
         let st2 = st.clone();
         let mid = midi_id.clone();
@@ -311,6 +306,23 @@ pub(crate) async fn run(st: &AppState, id: &str, rec: &JobRecord, quota: Quota, 
             Err(e) => return failed(format!("the renderer crashed: {e}")),
         }
     };
+    run_song(st, id, rec, song, quota, cancel).await
+}
+
+/// Run a queued song render using a pre-loaded (optionally note-edited) [`Song`].
+pub(crate) async fn run_song(
+    st: &AppState,
+    id: &str,
+    rec: &JobRecord,
+    song: Arc<Song>,
+    quota: Quota,
+    cancel: Arc<AtomicBool>,
+) -> Outcome {
+    let parts: Vec<Value> = rec.options["parts"].as_array().cloned().unwrap_or_default();
+    let options = rec.options["options"].clone();
+    let default_corpus = rec.voice.clone();
+
+    let svc = &st.ytpmv;
     let opts = Options::from_json(&options, MAX_SECONDS);
     let mut banks: Banks = HashMap::new();
     if !opts.synth {
