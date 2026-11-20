@@ -1,0 +1,17 @@
+services:
+  ytp-machine:
+    build: .
+    ports:
+      - "8765:8765"
+    volumes:
+      - ytp_data:/data
+    restart: unless-stopped
+    # Optional server configuration (see `ytp-machine serve --help`):
+    # environment:
+    #   YTP_JOB_WORKERS: "2"       # Max concurrent render jobs across all users (default: 2)
+    #   YTP_CLIP_CACHE_MB: "500"   # Cut-clip cache size cap in MB; 0 disables (default: 500)
+    #   YTP_TRUST_PROXY: "true"    # Trust X-Forwarded-For / X-Forwarded-Host behind a reverse proxy
+    #   YTP_SECURE_COOKIES: "true" # Always mark session cookies Secure (when behind HTTPS)
+
+volumes:
+  ytp_data:
