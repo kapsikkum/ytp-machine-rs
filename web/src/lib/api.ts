@@ -3,6 +3,10 @@ import type {
   AuthStateResponse,
   BotsReport,
   Corpus,
+  CorpusClip,
+  CorpusDiagnostics,
+  CorpusSource,
+  CorpusWaveform,
   EncoderReport,
   JobRecord,
   LoginResponse,
@@ -15,6 +19,9 @@ import type {
   Role,
   Quota,
   Share,
+  SpliceLookup,
+  SpliceRecipe,
+  SpliceRecipeGroup,
   Token,
   User,
   YtpmvInfo
@@ -260,7 +267,39 @@ export const api = {
       form.append('file', file);
       return request<Corpus>('/corpora/install', { method: 'POST', form });
     },
-    remove: (name: string) => request<void>(`/corpora/${enc(name)}`, json('DELETE'))
+    remove: (name: string) => request<void>(`/corpora/${enc(name)}`, json('DELETE')),
+    sources: (name: string) => request<CorpusSource[]>(`/corpora/${enc(name)}/sources`),
+    clips: (
+      name: string,
+      q?: { source_id?: number; q?: string; kind?: 'word' | 'noise' | 'all'; limit?: number; offset?: number }
+    ) => request<CorpusClip[]>(`/corpora/${enc(name)}/clips`, { query: q }),
+    mediaUrl: (name: string, sourceId: number) => `${BASE}/corpora/${enc(name)}/media/${sourceId}`,
+    waveform: (
+      name: string,
+      q: { source_id: number; start?: number; duration?: number; buckets?: number },
+      signal?: AbortSignal
+    ) => request<CorpusWaveform>(`/corpora/${enc(name)}/waveform`, { query: q, signal }),
+    addClip: (
+      name: string,
+      b: { source_id: number; kind?: 'word' | 'noise'; word: string; start_time: number; end_time: number }
+    ) => request<CorpusClip>(`/corpora/${enc(name)}/clips`, json('POST', b)),
+    updateClip: (
+      name: string,
+      id: number,
+      b: { kind?: 'word' | 'noise'; word: string; start_time: number; end_time: number }
+    ) => request<CorpusClip>(`/corpora/${enc(name)}/clips/${id}`, json('PATCH', b)),
+    deleteClip: (name: string, id: number, kind: 'word' | 'noise' = 'word') =>
+      request<void>(`/corpora/${enc(name)}/clips/${id}`, { method: 'DELETE', query: { kind } }),
+    diagnostics: (name: string) => request<CorpusDiagnostics>(`/corpora/${enc(name)}/diagnostics`),
+    spliceLookup: (name: string, word: string, mode: 'strict' | 'loose' | 'desperate' = 'strict') =>
+      request<SpliceLookup>(`/corpora/${enc(name)}/splice/lookup`, { query: { word, mode } }),
+    recipes: (name: string) => request<SpliceRecipe[]>(`/corpora/${enc(name)}/splice/recipes`),
+    saveRecipe: (name: string, word: string, groups: SpliceRecipeGroup[]) =>
+      request<SpliceRecipe>(`/corpora/${enc(name)}/splice/recipes/${enc(word)}`, json('POST', { groups })),
+    deleteRecipe: (name: string, word: string) =>
+      request<void>(`/corpora/${enc(name)}/splice/recipes/${enc(word)}`, json('DELETE')),
+    splicePreview: (name: string, segments: { clip_id: number; start: number; end: number }[], signal?: AbortSignal) =>
+      audio(`/corpora/${enc(name)}/splice/preview`, { segments }, signal).then((r) => r.blob)
   },
 
   media: {

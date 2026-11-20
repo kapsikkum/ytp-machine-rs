@@ -352,3 +352,84 @@ export interface Share {
   username: string;
   access: 'read' | 'write';
 }
+
+// ── Corpus Editor & Splice ───────────────────────────────────────────────────
+
+export interface CorpusSource {
+  id: number;
+  title: string | null;
+  file: string;
+  clips: number;
+  noises: number;
+}
+
+export interface CorpusClip {
+  id: number;
+  source_id: number;
+  word: string;
+  start_time: number;
+  end_time: number;
+  source_file: string;
+  edited: boolean;
+  kind: 'word' | 'noise';
+}
+
+export interface CorpusWaveform {
+  start: number;
+  duration: number;
+  peaks: [number, number][];
+}
+
+export interface CorpusDiagnostics {
+  clips: number;
+  words: number;
+  noises: number;
+  sources: number;
+  edited: number;
+  recipes: number;
+  boundary_reports: number;
+  missing_files: string[];
+  invalid_clips: number;
+}
+
+export interface SpliceRecipeGroup {
+  phones: string[];
+  from: string[];
+  clip_id?: number;
+  start?: number;
+  end?: number;
+}
+
+export interface SpliceRecipe {
+  word: string;
+  groups: SpliceRecipeGroup[];
+}
+
+export interface SpliceAutoSegment {
+  clip_id: number | null;
+  source_id: number | null;
+  word: string;
+  start_time: number;
+  end_time: number;
+  approx: boolean;
+  cut: boolean;
+  phones: string[] | null;
+  at: number | null;
+}
+
+export interface SpliceCandidate {
+  clip_id: number;
+  word: string;
+  source_id: number;
+  start_time: number;
+  end_time: number;
+}
+
+export interface SpliceLookup {
+  word: string;
+  mode: 'strict' | 'loose' | 'desperate';
+  phonemes: string[];
+  auto_segments: SpliceAutoSegment[];
+  candidates: Record<string, SpliceCandidate[]>;
+  saved_recipe: SpliceRecipeGroup[] | null;
+}
