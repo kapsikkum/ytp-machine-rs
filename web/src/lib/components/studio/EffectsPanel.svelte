@@ -1,6 +1,14 @@
 <script lang="ts">
-  import { clipLabel, hasPicture, type Effect, type Place, type ProjectClip } from '#lib/project.ts';
-  import { clampSourceSpan, cleanCaptionText, cleanLabel, moveEffect } from '#lib/studio.ts';
+  import { clipLabel, hasPicture, type ClipNote, type Effect, type Place, type ProjectClip } from '#lib/project.ts';
+  import {
+    clampMidiPitch,
+    clampMidiVelocity,
+    clampSourceSpan,
+    cleanCaptionText,
+    cleanLabel,
+    midiNoteName,
+    moveEffect
+  } from '#lib/studio.ts';
   import type { MediaAsset } from '#lib/types.ts';
 
   // Effects of the selected clip (crates/ytp-core/src/timeline.rs, `Effect`).
@@ -10,6 +18,7 @@
   let {
     clip,
     editable = true,
+    trackGenerated = false,
     corpora = [],
     projectCorpus = '',
     captionsOn = false,
@@ -19,10 +28,12 @@
     ongenerated,
     onlabel,
     oncaption,
-    onsourcespan
+    onsourcespan,
+    onnote
   }: {
     clip: ProjectClip;
     editable?: boolean;
+    trackGenerated?: boolean;
     corpora?: string[];
     projectCorpus?: string;
     captionsOn?: boolean;
@@ -38,6 +49,8 @@
     oncaption?: (text: string | undefined) => void;
     /** Sets the source in/out span (seconds) for media or corpus clips. */
     onsourcespan?: (in_: number, out: number) => void;
+    /** Sets the clip's YTPMV note pitch and velocity. */
+    onnote?: (note: ClipNote) => void;
   } = $props();
 
   type Numeric = 'speed' | 'stretch' | 'pitch' | 'volume' | 'fade_in' | 'fade_out' | 'pause';
@@ -96,6 +109,17 @@
   let captionDraft = $state('');
   let inDraft = $state('');
   let outDraft = $state('');
+  let pitchDraft = $state<string | number>('');
+  let velDraft = $state(100);
+
+  const hasNote = $derived(clip.note !== undefined || clip.source.type === 'synth' || trackGenerated);
+  const currentNote = $derived.by<ClipNote>(() => {
+    if (clip.note) return clip.note;
+    if (clip.source.type === 'synth' && clip.source.notes[0]) {
+      return { pitch: clip.source.notes[0].pitch, velocity: clip.source.notes[0].velocity };
+    }
+    return { pitch: 60, velocity: 100 };
+  });
 
   // A different clip starts with a clean warning line.
   $effect(() => {
@@ -110,6 +134,10 @@
     if (clip.source.type === 'media' || clip.source.type === 'corpus_clip') {
       inDraft = clip.source.in.toFixed(3);
       outDraft = clip.source.out.toFixed(3);
+    }
+    if (hasNote) {
+      pitchDraft = String(currentNote.pitch);
+      velDraft = currentNote.velocity;
     }
   });
 
@@ -356,6 +384,45 @@
     while (new TextEncoder().encode(s).length > 64) s = [...s].slice(0, -1).join('');
     return s;
   }
+
+  function transpose(delta: number) {
+    if (!editable || !onnote) return;
+    warn = '';
+    const pitch = clampMidiPitch(currentNote.pitch + delta);
+    if (pitch === currentNote.pitch) return;
+    onnote({ pitch, velocity: currentNote.velocity });
+  }
+
+  function commitPitch() {
+    if (!editable || !onnote) return;
+    const raw = pitchDraft == null ? '' : String(pitchDraft).trim();
+    const parsed = Number(raw);
+    if (raw === '' || !Number.isFinite(parsed)) {
+      warn = `MIDI pitch accepts 0 to 127; “${raw}” is not a number, so ${currentNote.pitch} was kept.`;
+      pitchDraft = String(currentNote.pitch);
+      return;
+    }
+    const pitch = clampMidiPitch(parsed);
+    warn = pitch === Math.round(parsed) ? '' : `MIDI pitch accepts 0 to 127; ${parsed} was clamped to ${pitch}.`;
+    pitchDraft = String(pitch);
+    if (pitch !== currentNote.pitch) {
+      onnote({ pitch, velocity: currentNote.velocity });
+    }
+  }
+
+  function previewVelocity(raw: string) {
+    velDraft = clampMidiVelocity(Number(raw));
+  }
+
+  function commitVelocity(raw: string) {
+    if (!editable || !onnote) return;
+    warn = '';
+    const velocity = clampMidiVelocity(Number(raw));
+    velDraft = velocity;
+    if (velocity !== currentNote.velocity) {
+      onnote({ pitch: currentNote.pitch, velocity });
+    }
+  }
 </script>
 
 <section class="card effects" aria-label="Effects of the selected clip">
@@ -368,6 +435,57 @@
 
   {#if warn}
     <p class="warn" role="alert">{warn}</p>
+  {/if}
+
+  {#if hasNote}
+    <div class="place">
+      <div class="group">
+        <span class="glabel">note</span>
+        <div class="cap-col">
+          <div class="note-edit">
+            <span class="note-pill">{midiNoteName(currentNote.pitch)} · MIDI {currentNote.pitch}</span>
+            <div class="chips">
+              {#each [-12, -1, 1, 12] as delta (delta)}
+                <button
+                  type="button"
+                  class="chip"
+                  disabled={!editable || !onnote}
+                  onclick={() => transpose(delta)}
+                >{delta > 0 ? `+${delta}` : delta}</button>
+              {/each}
+            </div>
+          </div>
+          <div class="note-edit">
+            <label class="note-field">pitch
+              <input
+                type="number"
+                min="0"
+                max="127"
+                step="1"
+                bind:value={pitchDraft}
+                disabled={!editable || !onnote}
+                aria-label="MIDI pitch, 0 to 127"
+                onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitPitch(); } }}
+              />
+            </label>
+            <button type="button" disabled={!editable || !onnote} onclick={commitPitch}>set</button>
+            <label class="note-vel">vel {velDraft}
+              <input
+                type="range"
+                min="1"
+                max="127"
+                step="1"
+                value={velDraft}
+                disabled={!editable || !onnote}
+                aria-label="MIDI velocity"
+                oninput={(ev) => previewVelocity(ev.currentTarget.value)}
+                onchange={(ev) => commitVelocity(ev.currentTarget.value)}
+              />
+            </label>
+          </div>
+        </div>
+      </div>
+    </div>
   {/if}
 
   {#if onlabel || (hasPicture(clip) && oncaption) || ((clip.source.type === 'media' || clip.source.type === 'corpus_clip') && onsourcespan)}
@@ -572,12 +690,18 @@
 
   .inline-edit { display: flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
   .inline-edit input { flex: 1; min-width: 10rem; max-width: 24rem; padding: .22rem .45rem; font-size: .76rem; }
-  .inline-edit button, .span-edit button { font-size: .7rem; padding: .2rem .5rem; }
+  .inline-edit button, .span-edit button, .note-edit button:not(.chip) { font-size: .7rem; padding: .2rem .5rem; }
   .cap-col { display: flex; flex-direction: column; gap: .25rem; }
   .src-info { font-size: .74rem; color: var(--muted); }
   .span-edit { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; font-size: .72rem; color: var(--dim); }
   .span-edit label { display: inline-flex; align-items: center; gap: .3rem; }
   .span-edit input { width: 5.8rem; padding: .2rem .4rem; font-size: .74rem; text-align: right; }
+  .note-edit { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
+  .note-pill { font-size: .74rem; color: var(--yellow); font-variant-numeric: tabular-nums; padding: .14rem .5rem; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); }
+  .note-field { display: inline-flex; align-items: center; gap: .3rem; font-size: .72rem; color: var(--dim); }
+  .note-field input { width: 4.8rem; padding: .2rem .4rem; font-size: .74rem; text-align: right; }
+  .note-vel { display: inline-flex; align-items: center; gap: .35rem; font-size: .72rem; color: var(--dim); font-variant-numeric: tabular-nums; }
+  .note-vel input { width: 7rem; }
 
   .adder { display: flex; flex-direction: column; gap: .45rem; border-top: 1px dashed var(--line); padding-top: .65rem; }
   .group { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); align-items: baseline; gap: .6rem; }

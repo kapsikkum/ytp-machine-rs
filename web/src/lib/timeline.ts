@@ -24,6 +24,7 @@ export interface Track {
   color: string;
   mute?: boolean;
   solo?: boolean;
+  allowOverlap?: boolean;
   clips?: Clip[];
   notes?: Note[];
 }

@@ -75,6 +75,7 @@
 
   // Room on the track around where the clip was, between its neighbours.
   function room(track: Track, id: string, start: number, end: number): { lo: number; hi: number } {
+    if (track.allowOverlap) return { lo: 0, hi: Math.max(duration, end) + 10 };
     let lo = 0;
     // The ruler grows with the project, so the last clip may still extend.
     let hi = Math.max(duration, end);

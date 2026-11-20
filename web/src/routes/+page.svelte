@@ -4,9 +4,9 @@
   import { api, ApiError, errorText, type PreviewInfo } from '#lib/api.ts';
   import { can } from '#lib/auth.ts';
   import { ProjectHistory } from '#lib/history.ts';
-  import { mixOf, projectDuration, toTimelineTracks, type Effect, type Place, type Project, type ProjectClip, type ProjectMeta, type StoredProject } from '#lib/project.ts';
+  import { mixOf, projectDuration, toTimelineTracks, type ClipNote, type Effect, type Place, type Project, type ProjectClip, type ProjectMeta, type ProjectTrack, type StoredProject } from '#lib/project.ts';
   import { persisted } from '#lib/store.ts';
-  import { MIN_CLIP, canSplitClip, gapAround, mediaClipFor, nextClipId, roomAt, splitClipAt } from '#lib/studio.ts';
+  import { MIN_CLIP, canSplitClip, clampMidiPitch, gapAround, mediaClipFor, midiNoteName, nextClipId, noteClipFor, roomAt, splitClipAt } from '#lib/studio.ts';
   import { type Track, type TrackKind } from '#lib/timeline.ts';
   import type { MediaAsset } from '#lib/types.ts';
   import { corpora, selectedVoice } from '#lib/voice.ts';
@@ -234,6 +234,8 @@
   let addNote = $state('');
   // What the next "+ generated" clip should say; cleared once it is added.
   let generatedPrompt = $state('');
+  let notePitchDraft = $state<string | number>(60);
+  let noteDurationDraft = $state<string | number>(0.25);
 
   function addGeneratedClip() {
     const track = videoTrack;
@@ -274,6 +276,20 @@
     selected = selectedTrack.id;
     selectedClip = { track: selectedTrack.id, clip: id };
     pickingMedia = false;
+    dirty = true;
+    record();
+  }
+
+  function addNoteClip() {
+    if (!project || !canWrite || !selectedTrack?.generated) return;
+    const pitch = clampMidiPitch(Number(notePitchDraft));
+    const rawDur = Number(noteDurationDraft);
+    const dur = Math.max(MIN_CLIP, Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 0.25);
+    const clip = noteClipFor($state.snapshot(selectedTrack) as ProjectTrack, playhead, nextClipId(project), pitch, dur);
+    selectedTrack.clips.push(clip);
+    selected = selectedTrack.id;
+    selectedClip = { track: selectedTrack.id, clip: clip.id };
+    addNote = '';
     dirty = true;
     record();
   }
@@ -412,6 +428,21 @@
     record();
   }
 
+  function setClipNote(next: ClipNote) {
+    if (!project || !selectedClip || !canWrite) return;
+    const { track: trackId, clip: clipId } = selectedClip;
+    const track = project.tracks.find((t) => t.id === trackId);
+    const clip = track?.clips.find((c) => c.id === clipId);
+    if (!clip) return;
+    clip.note = next;
+    if (clip.source.type === 'synth' && clip.source.notes.length > 0) {
+      clip.source.notes[0].pitch = next.pitch;
+      clip.source.notes[0].velocity = next.velocity;
+    }
+    dirty = true;
+    record();
+  }
+
   // Moving the selected clip to another track of its own kind (video to video,
   // audio to audio). The clip keeps its time, so it may now overlap a clip on
   // its new track: that is legal and composites as picture-in-picture. Only the
@@ -468,7 +499,7 @@
     }
     let changed = false;
     if (field === 'start') {
-      const g = gapAround(track.clips, clip.id, clip.start, clip.start + clip.duration);
+      const g = gapAround(track.clips, clip.id, clip.start, clip.start + clip.duration, track.generated);
       const hi = g.hi === Infinity ? Math.max(g.lo, n) : Math.max(g.lo, g.hi - clip.duration);
       const start = clamp(n, g.lo, hi);
       if (start !== clip.start) {
@@ -476,7 +507,7 @@
         changed = true;
       }
     } else {
-      const g = gapAround(track.clips, clip.id, clip.start, clip.start + clip.duration);
+      const g = gapAround(track.clips, clip.id, clip.start, clip.start + clip.duration, track.generated);
       const max = g.hi === Infinity ? Math.max(MIN_CLIP, n) : Math.max(MIN_CLIP, g.hi - clip.start);
       const duration = clamp(n, MIN_CLIP, max);
       if (duration !== clip.duration) {
@@ -801,16 +832,27 @@
   });
 
   // What the preview windows are made of: changes when the project, its
-  // revision or the mixer does.
-  const version = $derived(project && stored ? `${stored.id}:${stored.revision}:${JSON.stringify(mixOf(project).map((t) => [t.mute, t.solo, t.volume]))}` : '');
+  // revision, the mixer, or unsaved owner edits change.
+  const version = $derived(
+    project && stored
+      ? dirty && stored.access === 'owner'
+        ? `${stored.id}:${stored.revision}:${editTick}`
+        : `${stored.id}:${stored.revision}:${JSON.stringify(mixOf(project).map((t) => [t.mute, t.solo, t.volume]))}`
+      : ''
+  );
 
   const loader = $derived.by(() => {
     const p = project;
     const s = stored;
+    void editTick;
     if (!p || !s) return null;
-    const mix = dirty ? mixOf(p) : undefined;
+    const useInline = dirty && s.access === 'owner';
+    const snap = useInline ? ($state.snapshot(p) as Project) : undefined;
+    const mix = !useInline && dirty ? mixOf(p) : undefined;
     return async (start: number, length: number, signal: AbortSignal): Promise<Blob> => {
-      const r = await api.preview({ project_id: s.id, start, duration: length, tracks: mix }, signal);
+      const r = useInline
+        ? await api.preview({ project: snap, start, duration: length }, signal)
+        : await api.preview({ project_id: s.id, start, duration: length, tracks: mix }, signal);
       lastPreview = describe(r.info);
       return r.blob;
     };
@@ -1048,6 +1090,22 @@
           <button type="button" disabled={!canWrite || !selectedTrack || !$can('media.install')}
                   title={!$can('media.install') ? 'Requires media.install permission' : !canWrite ? 'Read-only access' : selectedTrack ? 'Add an uploaded video or audio clip to the selected track' : 'Select a track first'}
                   onclick={() => (pickingMedia = true)}>+ media</button>
+          {#if selectedTrack?.generated}
+            <span class="note-add">
+              <label class="timing">pitch
+                <input type="number" min="0" max="127" step="1" bind:value={notePitchDraft}
+                       disabled={!canWrite} aria-label="New note MIDI pitch" />
+              </label>
+              <span class="note-badge">{midiNoteName(Number(notePitchDraft))}</span>
+              <label class="timing">len
+                <input type="number" min="0.05" step="0.05" bind:value={noteDurationDraft}
+                       disabled={!canWrite} aria-label="New note duration, seconds" />
+              </label>
+              <button type="button" disabled={!canWrite}
+                      title={canWrite ? 'Add a note clip at the playhead on this YTPMV track' : 'Read-only access'}
+                      onclick={addNoteClip}>+ note</button>
+            </span>
+          {/if}
           {#if addNote}<span class="note" role="status">{addNote}</span>{/if}
         </span>
         <button type="button" class:on={project.captions} aria-pressed={project.captions}
@@ -1123,6 +1181,7 @@
       <EffectsPanel
         clip={selection}
         editable={canWrite}
+        trackGenerated={selectedTrack?.generated ?? false}
         corpora={$corpora.map((c) => c.name)}
         projectCorpus={project.corpus}
         captionsOn={project.captions}
@@ -1133,6 +1192,7 @@
         onlabel={setLabel}
         oncaption={setCaption}
         onsourcespan={setSourceSpan}
+        onnote={setClipNote}
       />
     {:else}
       <p class="meta">Select a clip in the timeline to edit its effects.</p>
@@ -1231,6 +1291,9 @@
   .timing { display: inline-flex; align-items: center; gap: .3rem; color: var(--dim); font-size: .72rem; }
   .timing input { width: 6rem; }
   .timing button { font-size: .68rem; padding: .15rem .4rem; }
+  .note-add { display: inline-flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
+  .note-add .timing input { width: 4.2rem; }
+  .note-badge { color: var(--yellow); font-size: .72rem; font-variant-numeric: tabular-nums; min-width: 2.2ch; }
   .tl-tools input[type=text] { width: 12rem; }
   .grow { flex: 1; }
 </style>

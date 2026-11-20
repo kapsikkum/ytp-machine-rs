@@ -3,14 +3,18 @@ import assert from 'node:assert/strict';
 import {
   MIN_CLIP,
   canSplitClip,
+  clampMidiPitch,
+  clampMidiVelocity,
   clampSourceSpan,
   cleanCaptionText,
   cleanLabel,
   gapAround,
   mediaClipFor,
   mediaCompatibility,
+  midiNoteName,
   moveEffect,
   nextClipId,
+  noteClipFor,
   roomAt,
   round6,
   roundMs,
@@ -81,14 +85,16 @@ describe('roomAt and gapAround', () => {
     assert.equal(roomAt(clips, 4.0), Infinity);
   });
 
-  it('computes neighbour bounds around a clip', () => {
+  it('computes neighbour bounds around a clip and allows overlap when requested', () => {
     const three = [
       { id: 'c0', start: 0, duration: 1 },
       { id: 'c1', start: 1.5, duration: 0.5 },
       { id: 'c2', start: 3.0, duration: 1 }
     ];
     assert.deepEqual(gapAround(three, 'c1', 1.5, 2.0), { lo: 1, hi: 3 });
+    assert.deepEqual(gapAround(three, 'c1', 1.5, 2.0, false), { lo: 1, hi: 3 });
     assert.deepEqual(gapAround(three, 'c2', 3.0, 4.0), { lo: 2, hi: Infinity });
+    assert.deepEqual(gapAround(three, 'c1', 1.5, 2.0, true), { lo: 0, hi: Infinity });
   });
 });
 
@@ -266,5 +272,106 @@ describe('clampSourceSpan, moveEffect, and clean helpers', () => {
     assert.equal(cleanLabel('a'.repeat(250)).length, 200);
     assert.equal(cleanCaptionText('   '), undefined);
     assert.equal(cleanCaptionText('b'.repeat(450)).length, 400);
+  });
+});
+
+describe('YTPMV note helpers', () => {
+  it('clamps MIDI pitch and velocity', () => {
+    assert.equal(clampMidiPitch(60.4), 60);
+    assert.equal(clampMidiPitch(-5), 0);
+    assert.equal(clampMidiPitch(200), 127);
+    assert.equal(clampMidiPitch(Number.NaN), 60);
+
+    assert.equal(clampMidiVelocity(80.6), 81);
+    assert.equal(clampMidiVelocity(0), 1);
+    assert.equal(clampMidiVelocity(999), 127);
+    assert.equal(clampMidiVelocity(Number.POSITIVE_INFINITY), 100);
+  });
+
+  it('formats MIDI note names with clamping', () => {
+    assert.equal(midiNoteName(0), 'C-1');
+    assert.equal(midiNoteName(60), 'C4');
+    assert.equal(midiNoteName(61), 'C#4');
+    assert.equal(midiNoteName(69), 'A4');
+    assert.equal(midiNoteName(127), 'G9');
+    assert.equal(midiNoteName(-10), 'C-1');
+    assert.equal(midiNoteName(999), 'G9');
+    assert.equal(midiNoteName(Number.NaN), 'C4');
+  });
+
+  it('builds a note clip inheriting corpus source on corpus song tracks', () => {
+    const track = {
+      id: 'a1',
+      kind: 'audio',
+      name: 'Lead',
+      mute: false,
+      solo: false,
+      volume: 1,
+      generated: true,
+      clips: [corpusClip({ id: 'c0', start: 0, duration: 0.5 })]
+    };
+    const c = noteClipFor(track, 1.2345, 'c5', 64, 0.4, 96);
+    assert.equal(c.id, 'c5');
+    assert.equal(c.start, 1.235);
+    assert.equal(c.duration, 0.4);
+    assert.deepEqual(c.note, { pitch: 64, velocity: 96 });
+    assert.deepEqual(c.source, {
+      type: 'corpus_clip',
+      corpus: 'rosen',
+      clip_id: 42,
+      file: 'clips/hello.mp4',
+      word: 'hello',
+      take: undefined,
+      in: 2.0,
+      out: 4.0
+    });
+  });
+
+  it('builds a synth note clip on empty or synth tracks', () => {
+    const emptyTrack = {
+      id: 'a2',
+      kind: 'audio',
+      name: 'Empty',
+      mute: false,
+      solo: false,
+      volume: 1,
+      generated: true,
+      clips: []
+    };
+    const fromEmpty = noteClipFor(emptyTrack, -2, 'c6', 69, 0.01);
+    assert.equal(fromEmpty.start, 0);
+    assert.equal(fromEmpty.duration, MIN_CLIP);
+    assert.deepEqual(fromEmpty.note, { pitch: 69, velocity: 100 });
+    assert.deepEqual(fromEmpty.source, {
+      type: 'synth',
+      chip: 'nes',
+      notes: [{ start: 0, dur: MIN_CLIP, pitch: 69, velocity: 100 }]
+    });
+
+    const synthTrack = {
+      id: 'a3',
+      kind: 'audio',
+      name: 'Bass',
+      mute: false,
+      solo: false,
+      volume: 1,
+      generated: true,
+      clips: [
+        {
+          id: 's0',
+          start: 0,
+          duration: 0.5,
+          source: { type: 'synth', chip: 'gb', notes: [{ start: 0, dur: 0.5, pitch: 48, velocity: 100 }] },
+          effects: []
+        }
+      ]
+    };
+    const fromSynth = noteClipFor(synthTrack, 0.5, 'c7', 52, 0.3, 110);
+    assert.deepEqual(fromSynth.note, { pitch: 52, velocity: 110 });
+    assert.deepEqual(fromSynth.source, {
+      type: 'synth',
+      chip: 'gb',
+      notes: [{ start: 0, dur: 0.3, pitch: 52, velocity: 110 }]
+    });
   });
 });

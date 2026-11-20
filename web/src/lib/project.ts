@@ -1,4 +1,5 @@
 import { TRACK_COLORS, type Track } from './timeline';
+import { midiNoteName } from './studio.ts';
 
 // The timeline model as the API speaks it (crates/ytp-core/src/timeline.rs).
 
@@ -30,6 +31,11 @@ export interface Place {
   h: number;
 }
 
+export interface ClipNote {
+  pitch: number;
+  velocity: number;
+}
+
 export interface ProjectClip {
   id: string;
   start: number;
@@ -40,6 +46,7 @@ export interface ProjectClip {
   place?: Place;
   label?: string;
   caption?: { text: string; words: [string, number, number][] };
+  note?: ClipNote;
 }
 
 export interface ProjectTrack {
@@ -103,6 +110,10 @@ export function hasPicture(c: ProjectClip): boolean {
 
 export function clipLabel(c: ProjectClip): string {
   if (c.label) return c.label;
+  if (c.note !== undefined) {
+    const tag = `♪ ${midiNoteName(c.note.pitch)}`;
+    return c.source.type === 'corpus_clip' && c.source.word ? `${tag} · ${c.source.word}` : tag;
+  }
   const s = c.source;
   switch (s.type) {
     case 'corpus_clip':
@@ -132,6 +143,7 @@ export function toTimelineTracks(p: Project): Track[] {
     color: TRACK_COLORS[i % TRACK_COLORS.length],
     mute: t.mute,
     solo: t.solo,
+    allowOverlap: t.generated,
     clips: t.clips.map((c) => ({ id: c.id, start: c.start, length: c.duration, label: clipLabel(c) }))
   }));
 }

@@ -1,4 +1,4 @@
-import type { Effect, Project, ProjectClip } from './project.ts';
+import type { ClipNote, ClipSource, Effect, Project, ProjectClip, ProjectTrack } from './project.ts';
 import type { MediaAsset } from './types.ts';
 
 export const MIN_CLIP = 0.05;
@@ -43,8 +43,10 @@ export function gapAround(
   clips: ProjectClip[],
   clipId: string,
   start: number,
-  end: number
+  end: number,
+  allowOverlap = false
 ): { lo: number; hi: number } {
+  if (allowOverlap) return { lo: 0, hi: Infinity };
   let lo = 0;
   let hi = Infinity;
   for (const o of clips) {
@@ -240,4 +242,56 @@ export function cleanLabel(raw: string): string | undefined {
 export function cleanCaptionText(raw: string): string | undefined {
   const s = raw.replace(/[\u0000-\u001F\u007F-\u009F]/g, '').trim().slice(0, 400).trim();
   return s || undefined;
+}
+
+const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+
+export function clampMidiPitch(v: number): number {
+  if (!Number.isFinite(v)) return 60;
+  return Math.min(127, Math.max(0, Math.round(v)));
+}
+
+export function clampMidiVelocity(v: number): number {
+  if (!Number.isFinite(v)) return 100;
+  return Math.min(127, Math.max(1, Math.round(v)));
+}
+
+export function midiNoteName(pitch: number): string {
+  const p = clampMidiPitch(pitch);
+  const octave = Math.floor(p / 12) - 1;
+  return `${NOTE_NAMES[p % 12]}${octave}`;
+}
+
+export function noteClipFor(
+  track: ProjectTrack,
+  playhead: number,
+  id: string,
+  pitch: number,
+  duration: number,
+  velocity = 100
+): ProjectClip {
+  const start = Number.isFinite(playhead) ? Math.max(0, roundMs(playhead)) : 0;
+  const dur = Number.isFinite(duration) ? Math.max(MIN_CLIP, roundMs(duration)) : 0.25;
+  const p = clampMidiPitch(pitch);
+  const vel = clampMidiVelocity(velocity);
+  const note: ClipNote = { pitch: p, velocity: vel };
+  const first = track.clips[0]?.source;
+  let source: ClipSource;
+  if (first?.type === 'corpus_clip') {
+    source = {
+      type: 'corpus_clip',
+      corpus: first.corpus,
+      clip_id: first.clip_id,
+      file: first.file,
+      word: first.word,
+      take: first.take,
+      in: first.in,
+      out: first.out
+    };
+  } else if (first?.type === 'synth') {
+    source = { type: 'synth', chip: first.chip, notes: [{ start: 0, dur, pitch: p, velocity: vel }] };
+  } else {
+    source = { type: 'synth', chip: 'nes', notes: [{ start: 0, dur, pitch: p, velocity: vel }] };
+  }
+  return { id, start, duration: dur, source, effects: [], note };
 }
