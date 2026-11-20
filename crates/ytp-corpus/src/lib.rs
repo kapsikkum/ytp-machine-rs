@@ -3,6 +3,7 @@
 
 pub mod bundle;
 pub mod data;
+pub mod edit;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ use ytp_core::{Error, Result};
 
 pub use bundle::{Limits, DB_NAME};
 pub use data::{ClipRow, CorpusData, ToneRow};
+pub use edit::{ClipEntry, Diagnostics, RecipeEntry, SourceSummary};
 
 const MARKER: &str = ".ytp-installed";
 
@@ -98,7 +100,7 @@ fn random_suffix() -> String {
     format!("{n:016x}")
 }
 
-async fn open_ro(db: &Path) -> Result<SqliteConnection> {
+pub(crate) async fn open_ro(db: &Path) -> Result<SqliteConnection> {
     SqliteConnectOptions::new()
         .filename(db)
         .read_only(true)
@@ -107,7 +109,16 @@ async fn open_ro(db: &Path) -> Result<SqliteConnection> {
         .map_err(|e| Error::invalid(format!("not a readable corpus database: {e}")))
 }
 
-async fn count(conn: &mut SqliteConnection, sql: &str) -> Result<i64> {
+pub async fn open_rw(db: &Path) -> Result<SqliteConnection> {
+    SqliteConnectOptions::new()
+        .filename(db)
+        .read_only(false)
+        .connect()
+        .await
+        .map_err(|e| Error::invalid(format!("not a writable corpus database: {e}")))
+}
+
+pub(crate) async fn count(conn: &mut SqliteConnection, sql: &str) -> Result<i64> {
     Ok(sqlx::query_scalar(sql).fetch_one(&mut *conn).await?)
 }
 
@@ -208,6 +219,11 @@ impl CorpusStore {
 
     pub fn dir(&self, name: &str) -> PathBuf {
         self.root.join(name)
+    }
+
+    /// Drop `name` from the summary cache so counts update immediately after edits.
+    pub fn invalidate(&self, name: &str) {
+        self.cache.lock().unwrap().remove(name);
     }
 
     /// Path for a temporary upload, on the same volume as the corpora so

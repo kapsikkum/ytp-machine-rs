@@ -10,7 +10,9 @@ use axum::routing::{on, MethodFilter, MethodRouter};
 use axum::Router;
 use ytp_auth::Permission::{self, *};
 
-use crate::handlers::{admin, auth, corpora, encode, jobs, media, misc, projects, tokens, ytpmv};
+use crate::handlers::{
+    admin, auth, corpora, encode, jobs, media, misc, projects, splice, tokens, ytpmv,
+};
 use crate::media::MAX_MEDIA_BYTES;
 use crate::{ws, AppState};
 
@@ -231,6 +233,59 @@ pub fn api(state: &AppState) -> (Router<AppState>, Vec<RouteSpec>) {
             MAX_BUNDLE_BYTES,
         )
         .delete("/api/corpora/{name}", Perm(CorpusDelete), corpora::delete)
+        .get("/api/corpora/{name}/sources", Perm(CorpusRead), corpora::sources)
+        .get("/api/corpora/{name}/clips", Perm(CorpusRead), corpora::clips)
+        .get(
+            "/api/corpora/{name}/media/{source_id}",
+            Perm(CorpusRead),
+            corpora::media,
+        )
+        .get(
+            "/api/corpora/{name}/waveform",
+            Perm(CorpusRead),
+            corpora::waveform,
+        )
+        .post("/api/corpora/{name}/clips", Perm(CorpusEdit), corpora::add_clip)
+        .patch(
+            "/api/corpora/{name}/clips/{id}",
+            Perm(CorpusEdit),
+            corpora::update_clip,
+        )
+        .delete(
+            "/api/corpora/{name}/clips/{id}",
+            Perm(CorpusEdit),
+            corpora::delete_clip,
+        )
+        .get(
+            "/api/corpora/{name}/diagnostics",
+            Perm(CorpusRead),
+            corpora::diagnostics,
+        )
+        .get(
+            "/api/corpora/{name}/splice/lookup",
+            Perm(CorpusRead),
+            splice::lookup,
+        )
+        .get(
+            "/api/corpora/{name}/splice/recipes",
+            Perm(CorpusRead),
+            splice::list_recipes,
+        )
+        .post(
+            "/api/corpora/{name}/splice/recipes/{word}",
+            Perm(CorpusEdit),
+            splice::save_recipe,
+        )
+        .delete(
+            "/api/corpora/{name}/splice/recipes/{word}",
+            Perm(CorpusEdit),
+            splice::delete_recipe,
+        )
+        .post(
+            "/api/corpora/{name}/splice/preview",
+            Perm(CorpusRead),
+            splice::preview,
+        )
         // media: uploads private to the user who made them; admins see all
         .get("/api/media", Perm(MediaInstall), media::list)
         .post_large(

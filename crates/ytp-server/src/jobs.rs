@@ -462,6 +462,11 @@ impl Jobs {
         }
     }
 
+    /// Forget the cached pool for corpus `name` so the next lookup reloads it.
+    pub fn drop_pool(&self, name: &str) {
+        self.pools.lock().unwrap().remove(name);
+    }
+
     /// The pool for corpus `name`, built once per version of its database.
     pub(crate) async fn pool(&self, st: &AppState, name: &str) -> Result<Arc<Pool>> {
         let version = st.corpora.version(name).ok_or_else(|| Error::not_found("no such corpus"))?;

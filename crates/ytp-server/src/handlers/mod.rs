@@ -6,5 +6,6 @@ pub mod jobs;
 pub mod media;
 pub mod misc;
 pub mod projects;
+pub mod splice;
 pub mod tokens;
 pub mod ytpmv;

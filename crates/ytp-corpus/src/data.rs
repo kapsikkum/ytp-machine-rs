@@ -133,7 +133,7 @@ async fn clip_rows(
         .collect()
 }
 
-async fn columns(conn: &mut SqliteConnection, table: &str) -> Vec<String> {
+pub(crate) async fn columns(conn: &mut SqliteConnection, table: &str) -> Vec<String> {
     sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
         .bind(table)
         .fetch_all(&mut *conn)
