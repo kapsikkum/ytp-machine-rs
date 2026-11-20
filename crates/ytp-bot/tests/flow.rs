@@ -22,6 +22,7 @@ fn quota(per_minute: u32) -> Quota {
         max_render_seconds: 60,
         max_height: 720,
         requests_per_minute: per_minute,
+        max_media_bytes: 0,
     }
 }
 

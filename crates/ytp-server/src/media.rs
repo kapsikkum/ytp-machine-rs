@@ -14,12 +14,14 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use ytp_core::time::{now, rfc3339};
 use ytp_core::{Error, Result};
 use ytp_encode::{Encoder, Probe};
+use ytp_media::proc::{self, RunError};
 
 /// Largest file one upload may store, bytes.
 pub const MAX_MEDIA_BYTES: usize = 200 << 20;
@@ -272,6 +274,74 @@ impl Service {
         assets
     }
 
+    /// Total bytes stored by `owner` across regular media assets (sidecars
+    /// and `.thumbs/` are ignored).
+    pub fn owner_bytes(&self, owner: i64) -> u64 {
+        self.list(owner)
+            .into_iter()
+            .fold(0u64, |acc, a| acc.saturating_add(a.bytes))
+    }
+
+    /// Cached JPEG thumbnail path for `owner`'s asset `id`.
+    pub fn thumb_path(&self, owner: i64, id: &str) -> PathBuf {
+        self.owner_dir(owner)
+            .join(".thumbs")
+            .join(format!("{id}.jpg"))
+    }
+
+    /// Return the cached JPEG thumbnail for `owner`'s `id`, generating it via
+    /// `ffmpeg` on demand for video and image assets.
+    pub fn ensure_thumbnail(&self, owner: i64, id: &str, ffmpeg: &Path) -> Result<PathBuf> {
+        let asset = self
+            .get(owner, id)
+            .ok_or_else(|| Error::not_found("no such media asset"))?;
+        if asset.kind == Kind::Audio {
+            return Err(Error::not_found("audio assets have no thumbnail"));
+        }
+        let thumb = self.thumb_path(owner, id);
+        if is_nonempty_regular_file(&thumb) {
+            return Ok(thumb);
+        }
+        let thumbs_dir = thumb
+            .parent()
+            .ok_or_else(|| Error::internal("invalid thumbnail path"))?;
+        std::fs::create_dir_all(thumbs_dir).map_err(Error::from)?;
+
+        let tmp = thumbs_dir.join(format!(
+            "{id}.{}.{:08x}.tmp.jpg",
+            std::process::id(),
+            rand::thread_rng().gen::<u32>()
+        ));
+        let src = self.file(owner, id, &asset.ext);
+
+        let seek_first = asset.kind == Kind::Video && asset.duration.is_some_and(|d| d >= 1.0);
+        let generated = if seek_first {
+            match run_thumb_ffmpeg(ffmpeg, &src, &tmp, Some("0.5")) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    run_thumb_ffmpeg(ffmpeg, &src, &tmp, None)
+                }
+            }
+        } else {
+            run_thumb_ffmpeg(ffmpeg, &src, &tmp, None)
+        };
+
+        if let Err(detail) = generated {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error::internal(detail));
+        }
+
+        if let Err(e) = std::fs::rename(&tmp, &thumb) {
+            let _ = std::fs::remove_file(&tmp);
+            if is_nonempty_regular_file(&thumb) {
+                return Ok(thumb);
+            }
+            return Err(Error::internal(format!("thumbnail rename failed: {e}")));
+        }
+        Ok(thumb)
+    }
+
     /// Every asset of every user (an admin's view), newest first.
     pub fn list_all(&self) -> Vec<Asset> {
         let Ok(rd) = std::fs::read_dir(&self.root) else {
@@ -409,6 +479,7 @@ impl Service {
             .ok_or_else(|| Error::not_found("no such media asset"))?;
         std::fs::remove_file(self.file(owner, id, &asset.ext)).map_err(Error::from)?;
         let _ = std::fs::remove_file(self.sidecar(owner, id));
+        let _ = std::fs::remove_file(self.thumb_path(owner, id));
         Ok(asset)
     }
 
@@ -438,6 +509,53 @@ fn is_regular_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .map(|m| m.file_type().is_file())
         .unwrap_or(false)
+}
+
+fn is_nonempty_regular_file(path: &Path) -> bool {
+    is_regular_file(path) && std::fs::metadata(path).is_ok_and(|m| m.len() > 0)
+}
+
+fn run_thumb_ffmpeg(
+    ffmpeg: &Path,
+    src: &Path,
+    tmp: &Path,
+    seek: Option<&str>,
+) -> std::result::Result<(), String> {
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+    if let Some(ss) = seek {
+        cmd.args(["-ss", ss]);
+    }
+    cmd.arg("-i")
+        .arg(src)
+        .args([
+            "-vf",
+            "scale='min(320,iw)':'min(320,ih)':force_original_aspect_ratio=decrease",
+            "-frames:v",
+            "1",
+            "-f",
+            "image2",
+            "-c:v",
+            "mjpeg",
+            "-q:v",
+            "5",
+        ])
+        .arg(tmp);
+    let out = proc::run(&mut cmd, Duration::from_secs(30), &|| true).map_err(|e| match e {
+        RunError::Spawn(err) => format!("ffmpeg unavailable: {err}"),
+        RunError::Timeout => "ffmpeg thumbnail timed out".to_string(),
+        RunError::Cancelled => "ffmpeg thumbnail cancelled".to_string(),
+    })?;
+    if !out.success {
+        return Err(format!(
+            "ffmpeg thumbnail failed: {}",
+            proc::trim_stderr(&out.stderr, 500)
+        ));
+    }
+    if !is_nonempty_regular_file(tmp) {
+        return Err("ffmpeg produced an empty thumbnail".to_string());
+    }
+    Ok(())
 }
 
 fn codec(probe: &Probe, kind: &str) -> Option<String> {
@@ -498,5 +616,24 @@ mod tests {
         assert!(!valid_id(""));
         assert!(!valid_id("../x"));
         assert!(!valid_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn thumbnails_dir_is_excluded_from_list_and_owner_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = Service::new(dir.path());
+        let owner = 7;
+        std::fs::create_dir_all(svc.owner_dir(owner)).unwrap();
+
+        let id = "aabbcc112233";
+        std::fs::write(svc.file(owner, id, "mp4"), vec![1u8; 123]).unwrap();
+        let thumb = svc.thumb_path(owner, id);
+        std::fs::create_dir_all(thumb.parent().unwrap()).unwrap();
+        std::fs::write(&thumb, vec![0xff, 0xd8, 0xff, 0xd9]).unwrap();
+
+        let listed = svc.list(owner);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, id);
+        assert_eq!(svc.owner_bytes(owner), 123);
     }
 }

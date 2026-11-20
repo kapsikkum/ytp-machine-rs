@@ -294,6 +294,7 @@ pub fn api(state: &AppState) -> (Router<AppState>, Vec<RouteSpec>) {
             media::upload,
             MAX_MEDIA_BYTES + (1 << 20),
         )
+        .get("/api/media/{id}/thumb", Perm(MediaInstall), media::thumb)
         .delete("/api/media/{id}", Perm(MediaInstall), media::delete)
         // events
         .get("/api/ws", Authenticated, ws::handler)

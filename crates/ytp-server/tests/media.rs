@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use axum::body::Body;
-use axum::http::{header, Method, Request, StatusCode};
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use common::{multipart, with_auth, Auth, TestApp};
+use http_body_util::BodyExt;
 use serde_json::{json, Value};
+use tower::ServiceExt;
 
 fn ffmpeg() -> PathBuf {
     std::env::var("YTP_FFMPEG").map(PathBuf::from).unwrap_or_else(|_| "ffmpeg".into())
@@ -260,4 +262,180 @@ async fn only_the_accepted_types_and_real_streams_get_in() {
         })
         .unwrap_or(0);
     assert_eq!(leftovers, 0, "a refused upload left a spool file behind");
+}
+
+fn make_png(dir: &Path) -> Vec<u8> {
+    let path = dir.join("still.png");
+    let ok = Command::new(ffmpeg())
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("color=c=blue:s=16x16:d=0.1")
+        .args(["-frames:v", "1"])
+        .arg(&path)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "ffmpeg could not make the fixture png");
+    std::fs::read(&path).unwrap()
+}
+
+fn make_wav(dir: &Path) -> Vec<u8> {
+    let path = dir.join("tone.wav");
+    let ok = Command::new(ffmpeg())
+        .args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
+        .arg("anullsrc=r=44100:cl=mono")
+        .args(["-t", "0.1"])
+        .arg(&path)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "ffmpeg could not make the fixture wav");
+    std::fs::read(&path).unwrap()
+}
+
+async fn get_bytes(t: &TestApp, uri: &str, auth: &Auth) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let req = with_auth(Request::builder().method(Method::GET).uri(uri), auth)
+        .body(Body::empty())
+        .unwrap();
+    let res = t.app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    (status, headers, bytes)
+}
+
+async fn role_with_media_quota(
+    t: &TestApp,
+    admin: &Auth,
+    role_name: &str,
+    user_name: &str,
+    max_media_bytes: u64,
+) -> Auth {
+    let r = t
+        .post(
+            "/api/admin/roles",
+            admin,
+            json!({
+                "name": role_name,
+                "permissions": ["media.install"],
+                "quota": {
+                    "max_concurrent_jobs": 1,
+                    "max_render_seconds": 60,
+                    "max_height": 720,
+                    "requests_per_minute": 60,
+                    "max_media_bytes": max_media_bytes
+                }
+            }),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    t.create_user(admin, user_name, &[role_name]).await
+}
+
+#[tokio::test]
+async fn media_storage_quota_is_enforced_and_freed_on_delete() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let t = TestApp::new().await;
+    let admin = t.setup_admin().await;
+
+    let bytes = make_mp4(t.dir.path());
+    let quota_bytes = (bytes.len() + bytes.len() / 2) as u64;
+    let alice = role_with_media_quota(&t, &admin, "capped", "alice", quota_bytes).await;
+
+    let first = upload(&t, &alice, "clip1.mp4", &bytes).await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.body);
+    let first_id = first.body["id"].as_str().unwrap().to_string();
+
+    let list = t.get("/api/media", &alice).await;
+    assert_eq!(list.status, StatusCode::OK);
+    assert_eq!(
+        list.headers.get("x-media-used-bytes").unwrap().to_str().unwrap(),
+        bytes.len().to_string()
+    );
+    assert_eq!(
+        list.headers.get("x-media-quota-bytes").unwrap().to_str().unwrap(),
+        quota_bytes.to_string()
+    );
+
+    let second = upload(&t, &alice, "clip2.mp4", &bytes).await;
+    assert_eq!(second.status, StatusCode::PAYLOAD_TOO_LARGE, "{:?}", second.body);
+    assert_eq!(second.code(), "quota_exceeded");
+
+    let del = t
+        .call(Method::DELETE, &format!("/api/media/{first_id}"), &alice, None)
+        .await;
+    assert_eq!(del.status, StatusCode::NO_CONTENT, "{:?}", del.body);
+
+    let retry = upload(&t, &alice, "clip3.mp4", &bytes).await;
+    assert_eq!(retry.status, StatusCode::OK, "{:?}", retry.body);
+
+    let zero_user = role_with_media_quota(&t, &admin, "no-media-space", "zoe", 0).await;
+    let denied = upload(&t, &zero_user, "clip.mp4", &bytes).await;
+    assert_eq!(denied.status, StatusCode::PAYLOAD_TOO_LARGE, "{:?}", denied.body);
+    assert_eq!(denied.code(), "quota_exceeded");
+}
+
+#[tokio::test]
+async fn media_thumbnails_are_generated_cached_and_owner_isolated() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let t = TestApp::new().await;
+    let admin = t.setup_admin().await;
+    let me = t.get("/api/auth/state", &admin).await;
+    let owner = me.body["user"]["id"].as_i64().unwrap();
+
+    let mp4 = make_mp4(t.dir.path());
+    let png = make_png(t.dir.path());
+    let wav = make_wav(t.dir.path());
+
+    let mp4_up = upload(&t, &admin, "clip.mp4", &mp4).await;
+    assert_eq!(mp4_up.status, StatusCode::OK, "{:?}", mp4_up.body);
+    let mp4_id = mp4_up.body["id"].as_str().unwrap().to_string();
+
+    let png_up = upload(&t, &admin, "still.png", &png).await;
+    assert_eq!(png_up.status, StatusCode::OK, "{:?}", png_up.body);
+    let png_id = png_up.body["id"].as_str().unwrap().to_string();
+
+    let wav_up = upload(&t, &admin, "tone.wav", &wav).await;
+    assert_eq!(wav_up.status, StatusCode::OK, "{:?}", wav_up.body);
+    let wav_id = wav_up.body["id"].as_str().unwrap().to_string();
+
+    let thumbs_dir = t
+        .st
+        .config
+        .data_dir
+        .join("media")
+        .join(owner.to_string())
+        .join(".thumbs");
+
+    for id in [&mp4_id, &png_id] {
+        let (status, headers, body) = get_bytes(&t, &format!("/api/media/{id}/thumb"), &admin).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "image/jpeg");
+        assert!(
+            headers
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("private"),
+            "{:?}",
+            headers.get(header::CACHE_CONTROL)
+        );
+        assert!(body.starts_with(&[0xFF, 0xD8]), "expected JPEG magic bytes");
+        assert!(thumbs_dir.join(format!("{id}.jpg")).is_file());
+    }
+
+    let (wav_status, _, _) = get_bytes(&t, &format!("/api/media/{wav_id}/thumb"), &admin).await;
+    assert_eq!(wav_status, StatusCode::NOT_FOUND);
+
+    let bob = t.create_user(&admin, "bob", &["editor"]).await;
+    let (bob_status, _, _) = get_bytes(&t, &format!("/api/media/{mp4_id}/thumb"), &bob).await;
+    assert_eq!(bob_status, StatusCode::NOT_FOUND);
+
+    let del = t
+        .call(Method::DELETE, &format!("/api/media/{mp4_id}"), &admin, None)
+        .await;
+    assert_eq!(del.status, StatusCode::NO_CONTENT, "{:?}", del.body);
+    assert!(!thumbs_dir.join(format!("{mp4_id}.jpg")).exists());
 }

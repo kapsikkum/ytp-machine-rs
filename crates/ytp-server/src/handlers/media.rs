@@ -18,7 +18,7 @@ use ytp_core::Error;
 
 use crate::auth::{ClientIp, CurrentUser};
 use crate::error::{ApiError, ApiPath, ApiQuery, ApiResult};
-use crate::media::{Listed, Meter, Service, MAX_MEDIA_BYTES};
+use crate::media::{Asset, Kind, Listed, Meter, Service, MAX_MEDIA_BYTES};
 use crate::AppState;
 
 /// Removes the spooled upload however the request ends.
@@ -49,6 +49,29 @@ fn field_error(e: MultipartError) -> ApiError {
     }
 }
 
+fn fmt_bytes(b: u64) -> String {
+    if b >= (1 << 20) {
+        format!("{:.1} MB", b as f64 / (1u64 << 20) as f64)
+    } else if b >= (1 << 10) {
+        format!("{} KB", b >> 10)
+    } else {
+        format!("{b} B")
+    }
+}
+
+fn quota_exceeded(used: u64, limit: u64) -> ApiError {
+    let msg = if limit == 0 {
+        "media storage is disabled for your role (0 KB quota)".to_string()
+    } else {
+        format!(
+            "media storage quota exceeded ({} used of {} limit)",
+            fmt_bytes(used),
+            fmt_bytes(limit)
+        )
+    };
+    ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "quota_exceeded", msg)
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ListQuery {
     /// `all=1`: every user's assets (admins only).
@@ -62,7 +85,7 @@ pub async fn list(
     State(st): State<AppState>,
     me: CurrentUser,
     ApiQuery(q): ApiQuery<ListQuery>,
-) -> ApiResult<Json<Vec<Listed>>> {
+) -> ApiResult<Response> {
     let service = Service::new(&st.config.data_dir);
     let all = matches!(q.all.as_deref(), Some("1" | "true" | "yes" | "on"));
     let assets = if all {
@@ -73,21 +96,39 @@ pub async fn list(
     } else {
         service.list(me.user.id)
     };
+    let used_bytes = assets.iter().map(|a| a.bytes).fold(0u64, u64::saturating_add);
     let ids: Vec<String> = assets.iter().map(|a| a.id.clone()).collect();
     let counts = st.auth.project_asset_counts(&ids).await?;
-    let out = assets
+    let out: Vec<Listed> = assets
         .into_iter()
         .map(|asset| Listed {
             referenced_by: counts.get(&asset.id).copied().unwrap_or(0),
             asset,
         })
         .collect();
-    Ok(Json(out))
+    let mut res = Json(out).into_response();
+    if !all {
+        if let Ok(v) = HeaderValue::from_str(&used_bytes.to_string()) {
+            res.headers_mut()
+                .insert(header::HeaderName::from_static("x-media-used-bytes"), v);
+        }
+        if let Ok(v) = HeaderValue::from_str(&me.quota.max_media_bytes.to_string()) {
+            res.headers_mut()
+                .insert(header::HeaderName::from_static("x-media-quota-bytes"), v);
+        }
+    }
+    Ok(res)
+}
+
+enum InstallOutcome {
+    Installed(Asset),
+    QuotaExceeded { used: u64, limit: u64 },
 }
 
 /// `POST /api/media`: multipart `file` (required) and optional `name`
-/// (defaults to the file's stem). Over 200 MB is 413; a type outside the
-/// allow-list, or a file ffprobe finds no stream in, is 422.
+/// (defaults to the file's stem). Over 200 MB or over the role's media quota
+/// is 413; a type outside the allow-list, or a file ffprobe finds no stream in,
+/// is 422.
 pub async fn upload(
     State(st): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -95,6 +136,12 @@ pub async fn upload(
     mut form: Multipart,
 ) -> ApiResult<Json<Listed>> {
     let service = Service::new(&st.config.data_dir);
+    let quota = me.quota.max_media_bytes;
+    let used = service.owner_bytes(me.user.id);
+    if quota == 0 || used >= quota {
+        return Err(quota_exceeded(used, quota));
+    }
+
     let tmp = TempFile(service.upload_path());
     let mut filename: Option<String> = None;
     let mut name: Option<String> = None;
@@ -116,6 +163,9 @@ pub async fn upload(
                             e.to_string(),
                         ));
                     }
+                    if used.saturating_add(meter.size() as u64) > quota {
+                        return Err(quota_exceeded(used, quota));
+                    }
                     out.write_all(&chunk).await.map_err(Error::from)?;
                 }
                 out.flush().await.map_err(Error::from)?;
@@ -134,12 +184,28 @@ pub async fn upload(
     let owner = me.user.id;
     let spool = tmp.0.clone();
     let (name, filename2) = (name.clone(), filename.clone());
-    let asset = tokio::task::spawn_blocking(move || {
-        service.install(owner, &spool, &filename2, name.as_deref(), &encoder)
+    let outcome = tokio::task::spawn_blocking(move || -> ytp_core::Result<InstallOutcome> {
+        let now_used = service.owner_bytes(owner);
+        let bytes = std::fs::metadata(&spool).map_or(0, |m| m.len());
+        if quota == 0 || now_used.saturating_add(bytes) > quota {
+            return Ok(InstallOutcome::QuotaExceeded {
+                used: now_used,
+                limit: quota,
+            });
+        }
+        let asset = service.install(owner, &spool, &filename2, name.as_deref(), &encoder)?;
+        Ok(InstallOutcome::Installed(asset))
     })
     .await
     .map_err(Error::internal)??;
     drop(tmp);
+
+    let asset = match outcome {
+        InstallOutcome::Installed(asset) => asset,
+        InstallOutcome::QuotaExceeded { used, limit } => {
+            return Err(quota_exceeded(used, limit));
+        }
+    };
 
     st.auth
         .audit(
@@ -208,4 +274,47 @@ pub async fn delete(
             .insert(header::HeaderName::from_static("x-media-referenced-by"), v);
     }
     Ok(res)
+}
+
+/// `GET /api/media/:id/thumb`: cached JPEG thumbnail (max 320px) for a video
+/// or image asset. Audio assets and unknown/other-user assets return 404.
+pub async fn thumb(
+    State(st): State<AppState>,
+    me: CurrentUser,
+    ApiPath(id): ApiPath<String>,
+) -> ApiResult<Response> {
+    if !crate::media::valid_id(&id) {
+        return Err(ApiError::not_found());
+    }
+    let service = Service::new(&st.config.data_dir);
+    let found = if is_admin(&me) {
+        service.find_any(&id)
+    } else {
+        service.get(me.user.id, &id).map(|a| (me.user.id, a))
+    };
+    let Some((owner, asset)) = found else {
+        return Err(ApiError::not_found());
+    };
+    if asset.kind == Kind::Audio {
+        return Err(ApiError::not_found());
+    }
+    let ffmpeg = st
+        .config
+        .ffmpeg
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let thumb_path =
+        tokio::task::spawn_blocking(move || service.ensure_thumbnail(owner, &id, &ffmpeg))
+            .await
+            .map_err(Error::internal)??;
+    let bytes = tokio::fs::read(&thumb_path).await.map_err(Error::from)?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        bytes,
+    )
+        .into_response())
 }
