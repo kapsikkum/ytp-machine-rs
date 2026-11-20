@@ -4,7 +4,13 @@
   import type { Quota, Role } from '#lib/types.ts';
   import PermissionPicker from './PermissionPicker.svelte';
 
-  const DEFAULT_QUOTA: Quota = { max_concurrent_jobs: 1, max_render_seconds: 60, max_height: 720, requests_per_minute: 30 };
+  const DEFAULT_QUOTA: Quota = {
+    max_concurrent_jobs: 1,
+    max_render_seconds: 60,
+    max_height: 720,
+    requests_per_minute: 30,
+    max_media_bytes: 512 * 1024 * 1024
+  };
   const QUOTA_FIELDS: { key: keyof Quota; label: string }[] = [
     { key: 'max_concurrent_jobs', label: 'concurrent jobs' },
     { key: 'max_render_seconds', label: 'render seconds' },
@@ -20,11 +26,15 @@
   // Editing copy of the open role.
   let draftPerms = $state<string[]>([]);
   let draftQuota = $state<Quota>({ ...DEFAULT_QUOTA });
+  let draftMediaMb = $state(512);
 
   let newName = $state('');
   let newPerms = $state<string[]>([]);
   let newQuota = $state<Quota>({ ...DEFAULT_QUOTA });
+  let newMediaMb = $state(512);
   let busy = $state(false);
+
+  const mbToBytes = (mb: number) => Math.max(0, Math.round(Number(mb) || 0)) * (1 << 20);
 
   async function load() {
     loading = true;
@@ -46,6 +56,7 @@
     open = r.name;
     draftPerms = [...r.permissions];
     draftQuota = { ...DEFAULT_QUOTA, ...r.quota };
+    draftMediaMb = Math.round((r.quota.max_media_bytes ?? DEFAULT_QUOTA.max_media_bytes!) / (1 << 20));
   }
 
   async function run(fn: () => Promise<unknown>) {
@@ -60,7 +71,10 @@
 
   const save = (r: Role) =>
     run(async () => {
-      await api.admin.roles.update(r.name, { permissions: draftPerms, quota: draftQuota });
+      await api.admin.roles.update(r.name, {
+        permissions: draftPerms,
+        quota: { ...draftQuota, max_media_bytes: mbToBytes(draftMediaMb) }
+      });
       open = null;
     });
   const remove = (r: Role) => {
@@ -71,10 +85,15 @@
     e.preventDefault();
     busy = true;
     await run(async () => {
-      await api.admin.roles.create({ name: newName.trim(), permissions: newPerms, quota: newQuota });
+      await api.admin.roles.create({
+        name: newName.trim(),
+        permissions: newPerms,
+        quota: { ...newQuota, max_media_bytes: mbToBytes(newMediaMb) }
+      });
       newName = '';
       newPerms = [];
       newQuota = { ...DEFAULT_QUOTA };
+      newMediaMb = 512;
     });
     busy = false;
   }
@@ -106,6 +125,7 @@
                   {#each QUOTA_FIELDS as f (f.key)}
                     <label>{f.label} <input type="number" min="0" step="1" bind:value={draftQuota[f.key]} /></label>
                   {/each}
+                  <label>media storage (MB) <input type="number" min="0" step="1" bind:value={draftMediaMb} /></label>
                 </div>
                 <div class="actions">
                   <button class="danger" disabled={r.builtin} title={r.builtin ? 'built-in roles cannot be deleted' : ''} onclick={() => remove(r)}>delete role</button>
@@ -131,6 +151,7 @@
         {#each QUOTA_FIELDS as f (f.key)}
           <label>{f.label} <input type="number" min="0" step="1" bind:value={newQuota[f.key]} /></label>
         {/each}
+        <label>media storage (MB) <input type="number" min="0" step="1" bind:value={newMediaMb} /></label>
       </div>
       <div class="actions"><span class="grow"></span><button class="primary" type="submit" disabled={busy || !newName.trim()}>create role</button></div>
     </form>

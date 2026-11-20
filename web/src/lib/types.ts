@@ -58,6 +58,7 @@ export interface Quota {
   max_render_seconds: number;
   max_height: number;
   requests_per_minute: number;
+  max_media_bytes?: number;
 }
 
 export interface Role {
@@ -314,6 +315,12 @@ export interface MediaAsset {
   audio_codec?: string;
   uploaded_at: string;
   referenced_by: number;
+}
+
+export interface MediaListWithUsage {
+  assets: MediaAsset[];
+  used_bytes: number | null;
+  quota_bytes: number | null;
 }
 
 /** One hardware probe from `GET /api/admin/encoders`. */

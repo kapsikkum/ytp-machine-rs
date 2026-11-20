@@ -27,6 +27,9 @@
   } = $props();
 
   let assets = $state<MediaAsset[]>([]);
+  let usedBytes = $state<number | null>(null);
+  let quotaBytes = $state<number | null>(null);
+  let failedThumbs = $state<Record<string, boolean>>({});
   let loading = $state(true);
   let busy = $state(false);
   let error = $state('');
@@ -37,9 +40,12 @@
     loading = true;
     error = '';
     try {
-      const list = await api.media.list();
-      assets = list;
-      onloaded?.(list);
+      const res = await api.media.listWithUsage();
+      assets = res.assets;
+      usedBytes = res.used_bytes;
+      quotaBytes = res.quota_bytes;
+      failedThumbs = {};
+      onloaded?.(res.assets);
     } catch (e) {
       error = errorText(e);
     } finally {
@@ -85,7 +91,14 @@
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="media-picker-title">
     <div class="head">
       <h3 id="media-picker-title">add media to {trackName}</h3>
-      <a class="manage" href="/media">manage library</a>
+      <div class="head-right">
+        {#if quotaBytes !== null}
+          <span class="quota-readout" class:warn={quotaBytes === 0 || (usedBytes ?? 0) >= quotaBytes * 0.9}>
+            {formatBytes(usedBytes ?? 0)} / {quotaBytes === 0 ? '0 MB' : formatBytes(quotaBytes)}
+          </span>
+        {/if}
+        <a class="manage" href="/media">manage library</a>
+      </div>
     </div>
 
     <p class="hint">
@@ -112,13 +125,21 @@
         {#each assets as a (a.id)}
           {@const reason = mediaCompatibility(a, trackKind)}
           <li>
-            <div class="info">
-              <div class="top">
-                <span class="name">{a.name}</span>
-                <span class="tag">{a.kind}</span>
+            <div class="lead">
+              {#if (a.kind === 'video' || a.kind === 'image') && !failedThumbs[a.id]}
+                <img class="thumb" src={api.media.thumbUrl(a.id)} alt="" loading="lazy"
+                     onerror={() => (failedThumbs[a.id] = true)} />
+              {:else}
+                <span class="thumb thumb-placeholder" aria-hidden="true">{a.kind === 'audio' ? '♪' : a.kind}</span>
+              {/if}
+              <div class="info">
+                <div class="top">
+                  <span class="name">{a.name}</span>
+                  <span class="tag">{a.kind}</span>
+                </div>
+                <span class="meta">{details(a)}</span>
+                {#if reason}<span class="reason">{reason}</span>{/if}
               </div>
-              <span class="meta">{details(a)}</span>
-              {#if reason}<span class="reason">{reason}</span>{/if}
             </div>
             <div class="pick">
               {#if reason}
@@ -151,6 +172,9 @@
     box-shadow: 0 20px 40px rgba(0, 0, 0, .6); display: flex; flex-direction: column; gap: .85rem;
   }
   .head { display: flex; align-items: baseline; justify-content: space-between; gap: .75rem; flex-wrap: wrap; }
+  .head-right { display: inline-flex; align-items: baseline; gap: .75rem; flex-wrap: wrap; }
+  .quota-readout { font-size: .72rem; color: var(--dim); }
+  .quota-readout.warn { color: var(--amber); }
   h3 { font-size: 1rem; font-weight: 600; color: var(--text); margin: 0; }
   .manage { font-size: .74rem; color: var(--blue); text-decoration: none; }
   .manage:hover { text-decoration: underline; }
@@ -167,6 +191,15 @@
     padding: .5rem .65rem; border: 1px solid var(--line); border-radius: 8px;
   }
   .assets li.empty { border-style: dashed; color: var(--dim); font-size: .76rem; justify-content: center; }
+  .lead { display: flex; align-items: center; gap: .65rem; min-width: 0; flex: 1; }
+  .thumb {
+    width: 48px; height: 30px; flex-shrink: 0; object-fit: cover; border-radius: 5px;
+    border: 1px solid var(--line-2); background: #101012; display: block;
+  }
+  .thumb-placeholder {
+    display: inline-flex; align-items: center; justify-content: center;
+    color: var(--dim); font-size: .75rem;
+  }
   .info { display: flex; flex-direction: column; gap: .18rem; min-width: 0; }
   .top { display: flex; align-items: center; gap: .45rem; flex-wrap: wrap; }
   .name { color: var(--text); font-size: .8rem; font-weight: 500; overflow-wrap: anywhere; }

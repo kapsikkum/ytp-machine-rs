@@ -11,6 +11,7 @@ import type {
   JobRecord,
   LoginResponse,
   MediaAsset,
+  MediaListWithUsage,
   MidiAnalysis,
   MidiEntry,
   PartSettingsJson,
@@ -92,7 +93,7 @@ function url(path: string, query?: Query): string {
   return u;
 }
 
-async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+async function requestWithResponse<T>(path: string, opts: RequestOptions = {}): Promise<{ data: T; res: Response }> {
   const method = opts.method ?? 'GET';
   const headers: Record<string, string> = { Accept: 'application/json' };
   let body: BodyInit | undefined;
@@ -112,7 +113,7 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     throw new ApiError(0, 'network', `could not reach the server (${e instanceof Error ? e.message : String(e)})`);
   }
 
-  if (res.status === 204) return undefined as T;
+  if (res.status === 204) return { data: undefined as T, res };
 
   const raw = await res.text();
   let data: unknown = undefined;
@@ -132,7 +133,18 @@ async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
     throw new ApiError(res.status, obj.error ?? `http_${res.status}`, obj.message ?? `the server replied ${res.status} — ${fallback}`);
   }
   if (data === undefined && raw) throw new ApiError(res.status, 'bad_response', "the server replied with something that isn't JSON");
-  return data as T;
+  return { data: data as T, res };
+}
+
+async function request<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  return (await requestWithResponse<T>(path, opts)).data;
+}
+
+function headerBytes(res: Response, name: string): number | null {
+  const v = res.headers.get(name);
+  if (v === null) return null;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
 /** POST JSON, get a WAV back, with what the server did in `X-Ytpmv-Info`. */
@@ -304,6 +316,15 @@ export const api = {
 
   media: {
     list: () => request<MediaAsset[]>('/media'),
+    listWithUsage: async (): Promise<MediaListWithUsage> => {
+      const { data, res } = await requestWithResponse<MediaAsset[]>('/media');
+      return {
+        assets: data,
+        used_bytes: headerBytes(res, 'x-media-used-bytes'),
+        quota_bytes: headerBytes(res, 'x-media-quota-bytes')
+      };
+    },
+    thumbUrl: (id: string) => `${BASE}/media/${enc(id)}/thumb`,
     upload: (file: File, name?: string) => {
       const form = new FormData();
       form.append('file', file);
