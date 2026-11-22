@@ -754,3 +754,74 @@ async fn waveform_and_splice_preview_with_ffmpeg() {
     assert!(wav.starts_with(b"RIFF"), "expected RIFF WAV header");
     assert!(wav.len() > 44);
 }
+
+#[tokio::test]
+async fn clip_spans_past_source_duration_are_rejected_and_counted() {
+    let t = TestApp::new().await;
+    let admin = t.setup_admin().await;
+    let name = install_default_corpus(&t, &admin).await;
+
+    // Give source 1 a recorded duration of 0.6 s. The fixture's 0.5..0.9 clip
+    // then already lies past it.
+    let db_path = t
+        .dir
+        .path()
+        .join("data")
+        .join("corpora")
+        .join(&name)
+        .join("corpus.db");
+    let mut conn = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .journal_mode(SqliteJournalMode::Delete)
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE sources ADD COLUMN duration REAL")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sources SET duration = 0.6 WHERE id = 1")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+
+    // Adding a clip past the source duration is refused with 422.
+    for body in [
+        json!({ "source_id": 1, "word": "late", "start_time": 0.7, "end_time": 1.2 }),
+        json!({ "source_id": 1, "word": "late", "start_time": 0.65, "end_time": 0.9 }),
+    ] {
+        let r = t
+            .post(&format!("/api/corpora/{name}/clips"), &admin, body.clone())
+            .await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "expected 422 for {body}: {:?}", r.body);
+    }
+
+    // A span inside the duration is still accepted.
+    let inside = t
+        .post(
+            &format!("/api/corpora/{name}/clips"),
+            &admin,
+            json!({ "source_id": 1, "word": "early", "start_time": 0.1, "end_time": 0.5 }),
+        )
+        .await;
+    assert_eq!(inside.status, StatusCode::OK, "{:?}", inside.body);
+
+    // Editing a clip past the duration is refused too.
+    let past = t
+        .call(
+            Method::PATCH,
+            &format!("/api/corpora/{name}/clips/1"),
+            &admin,
+            Some(json!({ "word": "hello", "start_time": 0.0, "end_time": 1.0 })),
+        )
+        .await;
+    assert_eq!(past.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", past.body);
+
+    // Diagnostics count the one fixture clip (0.5..0.9) past the duration.
+    let diag = t
+        .get(&format!("/api/corpora/{name}/diagnostics"), &admin)
+        .await;
+    assert_eq!(diag.status, StatusCode::OK, "{:?}", diag.body);
+    assert_eq!(diag.body["out_of_range"], 1);
+}

@@ -45,6 +45,7 @@ pub struct Diagnostics {
     pub boundary_reports: i64,
     pub missing_files: Vec<String>,
     pub invalid_clips: i64,
+    pub out_of_range: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -157,6 +158,52 @@ async fn lookup_source_rel(conn: &mut SqliteConnection, source_id: i64) -> Resul
             .fetch_optional(&mut *conn)
             .await?;
     Ok(from_clips)
+}
+
+/// The source's recorded duration in seconds, when the corpus has that column
+/// and a positive value for it.
+async fn source_duration(conn: &mut SqliteConnection, source_id: i64) -> Result<Option<f64>> {
+    if !columns(conn, "sources").await.iter().any(|c| c == "duration") {
+        return Ok(None);
+    }
+    let duration: Option<f64> =
+        sqlx::query_scalar::<_, Option<f64>>("SELECT duration FROM sources WHERE id = ? LIMIT 1")
+            .bind(source_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+    Ok(duration.filter(|d| d.is_finite() && *d > 0.0))
+}
+
+/// The duration of the source that clip `id` in `table` belongs to.
+async fn clip_source_duration(
+    conn: &mut SqliteConnection,
+    table: &str,
+    id: i64,
+) -> Result<Option<f64>> {
+    if !columns(conn, "sources").await.iter().any(|c| c == "duration") {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT s.duration FROM {table} c JOIN sources s ON s.id = c.source_id WHERE c.id = ? LIMIT 1"
+    );
+    let duration: Option<f64> = sqlx::query_scalar::<_, Option<f64>>(&sql)
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten();
+    Ok(duration.filter(|d| d.is_finite() && *d > 0.0))
+}
+
+/// Reject a span that lies past a known source duration. No column or a
+/// non-positive duration means the corpus predates the check: accept.
+fn check_span_in_source(start_time: f64, end_time: f64, duration: f64) -> Result<()> {
+    if end_time > duration + 1e-6 || start_time >= duration {
+        return Err(Error::invalid(format!(
+            "must have 0.0 <= start_time < end_time <= source duration ({duration} s)"
+        )));
+    }
+    Ok(())
 }
 
 async fn fetch_clip(
@@ -409,6 +456,9 @@ impl CorpusStore {
             if kind == "noise" {
                 ensure_noise_table(&mut conn).await?;
             }
+            if let Some(duration) = clip_source_duration(&mut conn, table, id).await? {
+                check_span_in_source(start_time, end_time, duration)?;
+            }
             let edited_col = has_edited(&mut conn, table).await;
             let sql = if edited_col {
                 format!(
@@ -462,6 +512,9 @@ impl CorpusStore {
             let source_file = lookup_source_rel(&mut conn, source_id)
                 .await?
                 .ok_or_else(|| Error::not_found("no such source"))?;
+            if let Some(duration) = source_duration(&mut conn, source_id).await? {
+                check_span_in_source(start_time, end_time, duration)?;
+            }
             let edited_col = has_edited(&mut conn, table).await;
             let sql = if edited_col {
                 format!(
@@ -605,6 +658,26 @@ impl CorpusStore {
                 .await?;
             }
 
+            let mut out_of_range = 0;
+            if columns(&mut conn, "sources").await.iter().any(|c| c == "duration") {
+                out_of_range += count(
+                    &mut conn,
+                    "SELECT count(*) FROM word_clips c
+                     JOIN sources s ON s.id = c.source_id
+                     WHERE s.duration > 0.0 AND c.end_time > s.duration + 1e-6",
+                )
+                .await?;
+                if has_noises {
+                    out_of_range += count(
+                        &mut conn,
+                        "SELECT count(*) FROM noise_clips c
+                         JOIN sources s ON s.id = c.source_id
+                         WHERE s.duration > 0.0 AND c.end_time > s.duration + 1e-6",
+                    )
+                    .await?;
+                }
+            }
+
             Ok::<_, Error>(Diagnostics {
                 clips,
                 words,
@@ -615,6 +688,7 @@ impl CorpusStore {
                 boundary_reports,
                 missing_files,
                 invalid_clips,
+                out_of_range,
             })
         }
         .await;
