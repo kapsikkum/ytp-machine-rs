@@ -129,10 +129,13 @@ pub fn apply_project_notes(song: &Song, project: &Project, speed: f64) -> Song {
             part.notes.clear();
             continue;
         }
-        let extracted: Option<Vec<Note>> = t
+        // Only clips that carry a note are part of the edit; a clip without
+        // one is a rest. A track with no note-bearing clip at all is legacy
+        // and keeps the song's original notes.
+        let mut notes: Vec<Note> = t
             .clips
             .iter()
-            .map(|c| {
+            .filter_map(|c| {
                 let (pitch, velocity) = clip_pitch_velocity(c)?;
                 Some(Note {
                     start: (c.start * speed).max(0.0),
@@ -142,7 +145,7 @@ pub fn apply_project_notes(song: &Song, project: &Project, speed: f64) -> Song {
                 })
             })
             .collect();
-        if let Some(mut notes) = extracted {
+        if !notes.is_empty() {
             notes.sort_by(|a, b| a.start.total_cmp(&b.start).then_with(|| a.pitch.cmp(&b.pitch)));
             part.notes = notes;
         }
@@ -317,19 +320,24 @@ mod tests {
     }
 
     #[test]
-    fn apply_project_notes_preserves_legacy_corpus_tracks_without_clip_note() {
+    fn apply_project_notes_applies_note_bearing_clips_only() {
         let song = sample_song();
         let proj = song_project_with_clips(
             vec![
                 corpus_clip("n0", 0.1, 0.2, Some(ClipNote { pitch: 70, velocity: 90 })),
-                // Legacy clip missing `note`: the whole track stays on the original song notes.
+                // A clip without `note` is a rest, not a reason to drop the edit.
                 corpus_clip("n1", 0.5, 0.5, None),
             ],
+            // No clip on this track carries a note: legacy, notes stay as they were.
             vec![corpus_clip("b0", 0.0, 1.0, None)],
         );
 
         let edited = apply_project_notes(&song, &proj, 1.0);
-        assert_eq!(edited.part("p1").unwrap().notes, song.part("p1").unwrap().notes);
+        let lead = edited.part("p1").unwrap();
+        assert_eq!(
+            lead.notes,
+            vec![Note { start: 0.1, dur: 0.2, pitch: 70, velocity: 90 }]
+        );
         assert_eq!(edited.part("p2").unwrap().notes, song.part("p2").unwrap().notes);
     }
 
