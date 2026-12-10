@@ -28,8 +28,8 @@ pub fn vote_weight(score: i64) -> f64 {
 
 /// Minimum plausible duration of a fully articulated `word`.
 pub fn duration_floor(word: &str) -> f64 {
-    match ytp_text::word_to_phonemes(word) {
-        Some(p) if !p.is_empty() => p.len() as f64 * MIN_PHONE_DUR,
+    match ytp_text::phoneme_count(word) {
+        Some(n) if n > 0 => n as f64 * MIN_PHONE_DUR,
         _ => (0.08f64).max(ytp_text::clen(word) as f64 * 0.025),
     }
 }

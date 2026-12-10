@@ -155,10 +155,29 @@ impl Measure {
 
 /// What a sound is like. `x` is trimmed first.
 pub fn measure(x: &[f32]) -> Measure {
+    measure_impl(x, true)
+}
+
+/// Fast measurement for shaped drum hits: skips YIN F0 tracking.
+pub fn measure_drum(x: &[f32]) -> Measure {
+    measure_impl(x, false)
+}
+
+fn measure_impl(x: &[f32], with_pitch: bool) -> Measure {
     let (a, b) = trim(x);
     let x = &x[a..b];
     let dur = x.len() as f64 / SR as f64;
-    let info = describe(&track_f0_default(x, SR), dur);
+    let (f0, midi, voiced, stability) = if with_pitch {
+        let info = describe(&track_f0_default(x, SR), dur);
+        (
+            info.f0.map(|f| round_to(f, 2)),
+            info.midi.map(|m| round_to(m, 2)),
+            round_to(info.voiced_ratio, 3),
+            round_to(info.stability.min(1200.0), 1),
+        )
+    } else {
+        (None, None, 0.0, 0.0)
+    };
     let hop = (0.005 * SR as f64) as usize;
     let n = (x.len() / hop).max(1);
     let env: Vec<f64> = if x.len() >= hop {
@@ -200,10 +219,10 @@ pub fn measure(x: &[f32]) -> Measure {
     let crest = if rms > 0.0 { peak / rms } else { 0.0 };
     Measure {
         dur: round_to(dur, 4),
-        f0: info.f0.map(|f| round_to(f, 2)),
-        midi: info.midi.map(|m| round_to(m, 2)),
-        voiced: round_to(info.voiced_ratio, 3),
-        stability: round_to(info.stability.min(1200.0), 1),
+        f0,
+        midi,
+        voiced,
+        stability,
         attack: round_to(attack, 4),
         centroid: round_to(centroid, 1),
         hf: round_to(hf, 3),
@@ -381,20 +400,32 @@ fn words_for(role: &str, bank: &Bank, frequent: &[String], noises: &[String], un
 }
 
 /// The clip measured whole, and cut into each drum hit in `groups`.
-fn measure_clip(env: &Env, take: &Take, groups: &[String], keep_going: &dyn Fn() -> bool) -> Option<Value> {
-    let audio = AudioCache::new(env.renderer.audio());
+fn measure_clip(
+    env: &Env,
+    audio: &AudioCache<'_>,
+    take: &Take,
+    need_word: bool,
+    groups: &[String],
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Value> {
     let seg = take.segment();
-    let (start, end) = extract_window(&seg, PAD_END, &audio);
+    let (start, end) = extract_window(&seg, PAD_END, audio);
     let x = decode_audio(env.ffmpeg, &seg.source_file, Some(start), Some(end - start), keep_going).ok()?;
     if !keep_going() {
         return None;
     }
     let mut out = Map::new();
     out.insert("v".into(), json!(MEASURE_VERSION));
-    out.insert("word".into(), measure(&x).to_json());
-    let (a, b) = trim(&x);
-    for g in groups {
-        out.insert(g.clone(), measure(&drums::shape(&x[a..b], g).0).to_json());
+    if need_word {
+        out.insert("word".into(), measure(&x).to_json());
+    }
+    if !groups.is_empty() {
+        let (a, b) = trim(&x);
+        for g in groups {
+            let shaped = drums::shape(&x[a..b], g).0;
+            let m = if g == "kick" { measure_drum(&shaped) } else { measure(&shaped) };
+            out.insert(g.clone(), m.to_json());
+        }
     }
     Some(Value::Object(out))
 }
@@ -445,25 +476,30 @@ pub fn recommend(
     groups.sort();
     groups.dedup();
 
-    let needs = |m: Option<&Value>| -> bool {
-        match m {
-            Some(m) => {
-                m.get("v").and_then(Value::as_i64) != Some(MEASURE_VERSION)
-                    || m.get("word").is_none()
-                    || groups.iter().any(|g| m.get(g).is_none())
-            }
-            None => true,
-        }
-    };
-    let todo: Vec<Take> = {
+    let todo: Vec<(Take, bool, Vec<String>)> = {
         let c = cache.lock().unwrap();
         let mut seen = HashSet::new();
         let mut todo = Vec::new();
         for (_, pairs) in wanted.iter() {
             for (_, t) in pairs {
                 let k = t.cache_key();
-                if needs(c.get(&k)) && seen.insert(k) {
-                    todo.push(t.clone());
+                if !seen.insert(k.clone()) {
+                    continue;
+                }
+                let entry = c.get(&k);
+                let fresh = entry.and_then(|m| m.get("v")).and_then(Value::as_i64) == Some(MEASURE_VERSION);
+                let need_word = !fresh || entry.is_none_or(|m| m.get("word").is_none());
+                let missing_groups: Vec<String> = if !fresh {
+                    groups.clone()
+                } else {
+                    groups
+                        .iter()
+                        .filter(|g| entry.is_none_or(|m| m.get(g).is_none()))
+                        .cloned()
+                        .collect()
+                };
+                if need_word || !missing_groups.is_empty() {
+                    todo.push((t.clone(), need_word, missing_groups));
                 }
             }
         }
@@ -477,6 +513,7 @@ pub fn recommend(
         let done = AtomicUsize::new(0);
         let stopped = AtomicBool::new(false);
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
+        let audio = AudioCache::new(env.renderer.audio());
         std::thread::scope(|s| {
             for _ in 0..workers {
                 s.spawn(|| loop {
@@ -488,7 +525,8 @@ pub fn recommend(
                         return;
                     }
                     let keep = || !stopped.load(Ordering::Relaxed);
-                    let m = measure_clip(env, &todo[i], &groups, &keep);
+                    let (ref take, need_word, ref missing_groups) = todo[i];
+                    let m = measure_clip(env, &audio, take, need_word, missing_groups, &keep);
                     results.lock().unwrap()[i] = m;
                     let d = done.fetch_add(1, Ordering::Relaxed) + 1;
                     if !progress("measuring", d, todo.len()) {
@@ -502,7 +540,7 @@ pub fn recommend(
         }
         let results = results.into_inner().unwrap();
         let mut c = cache.lock().unwrap();
-        for (t, m) in todo.iter().zip(results) {
+        for ((t, _, _), m) in todo.iter().zip(results) {
             let Some(Value::Object(new)) = m else { continue };
             let key = t.cache_key();
             let mut merged = match c.get(&key) {

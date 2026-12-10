@@ -18,6 +18,8 @@ default = ["matrix", "discord"]
 # The chat bots; turn either off to shrink the binary.
 matrix = ["ytp-bot/matrix"]
 discord = ["ytp-bot/discord"]
+# Optional CUDA acceleration for native Qwen3-TTS synthesis.
+cuda = ["ytp-synth/cuda"]
 
 [dependencies]
 ytp-core = { workspace = true }
@@ -30,10 +32,12 @@ ytp-music = { path = "../ytp-music" }
 ytp-ytpmv = { path = "../ytp-ytpmv" }
 ytp-encode = { path = "../ytp-encode" }
 ytp-render = { path = "../ytp-render" }
+ytp-synth = { path = "../ytp-synth" }
 ytp-bot = { path = "../ytp-bot", default-features = false }
 async-trait = { workspace = true }
 anyhow = { workspace = true }
 axum = { workspace = true }
+base64 = { workspace = true }
 clap = { workspace = true }
 futures-util = { workspace = true }
 mime_guess = { workspace = true }

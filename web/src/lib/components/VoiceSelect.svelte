@@ -12,10 +12,18 @@
   });
 </script>
 
-{#if $corpora.length > 1}
+{#if $corpora.length > 0}
   <label class="pill-select" {title}>{label}
     <select bind:value={$selectedVoice}>
       {#each $corpora as c (c.name)}<option value={c.name}>{c.name}</option>{/each}
     </select>
   </label>
+{:else}
+  <span class="meta"><a href="/editor" title="Open corpus editor">no corpus</a></span>
 {/if}
+
+<style>
+  .meta { font-size: .72rem; color: var(--dim); white-space: nowrap; }
+  .meta a { color: inherit; text-decoration: none; }
+  .meta a:hover { color: var(--text); text-decoration: underline; }
+</style>

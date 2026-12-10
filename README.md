@@ -1,30 +1,33 @@
 # ytp-machine
 
 Rust rewrite of the "michael-rosen-says" YTP generator: splices word clips from
-a speech corpus into YouTube Poop videos and YTPMV music, behind a multi-user
-web UI (SvelteKit, embedded in the binary).
+a speech corpus into YouTube Poop videos (with singing and channel vocoding) and
+YTPMV music (including emulated retro sound chips and console screens), behind a
+multi-user web UI (SvelteKit, embedded in the binary), CLI subcommands, and
+optional Matrix/Discord chat bots.
 
-Phase 1: server foundation, accounts/roles/tokens, corpus install/list/delete.
-Phase 2 (this): text and splice logic ported from the Python app, ffmpeg rendering, a job
-queue, and `POST /api/ytp/generate` with the `/ytp` page working end to end.
-YTPMV and projects still answer 501. API contract: [`docs/api.md`](docs/api.md).
+Full feature parity with the Python app is implemented: YTP generation with
+singing/vocoding, YTPMV rendering and MIDI workbench, Studio timeline projects,
+corpus management (`.tar.zst` bundles, tone measurement, noise detection,
+`pronunciations.csv`, saved splice recipes, clip cache), and chat bots.
+API contract: [`docs/api.md`](docs/api.md).
 
 Rendering needs `ffmpeg` on `PATH` (tested with 8.0.1), or `--ffmpeg <path>`.
-Not ported yet: forced alignment (cuts use the corpus's stored phones). Singing and the
-vocoder were removed pending a rework (requests that ask for them get a 422).
-Per-corpus `pronunciations.csv`, saved splice recipes and a clip cache are in.
 
 ## Layout
 
-- `crates/ytp-text`: tokenizer, CMUdict phonemes, number words, effects markup
+- `crates/ytp-core`: shared types (errors, events, timeline model, undo history)
+- `crates/ytp-text`: tokenizer, embedded CMUdict phonemes, number words, effects markup
 - `crates/ytp-splice`: clip choice, phoneme splicing, timeline (Python-compatible RNG)
-- `crates/ytp-media`: the ffmpeg renderer
-- `tools/text/export_data.py`: regenerates the vendored CMUdict/tables and test fixtures
-
-- `crates/ytp-core`: shared types (errors, events, timeline model)
+- `crates/ytp-music`: MIDI parsing, pitch tracking / TD-PSOLA singing, channel vocoder, retro sound chips (YM2612, NES 2A03, SN76489, SNES S-DSP, Game Boy, OPL2/OPL3, SID 6581/8580), mastering
+- `crates/ytp-ytpmv`: YTPMV orchestration, recommendations, mixing, console screens, oscilloscopes, video grid
+- `crates/ytp-media`: ffmpeg rendering and preview window pipeline
+- `crates/ytp-encode`: encoding presets and target sizing
 - `crates/ytp-auth`: users, roles, permissions, sessions, API tokens, audit log
-- `crates/ytp-corpus`: corpus bundles (`.tar.zst`) and read-only corpus databases
-- `crates/ytp-server`: the `ytp-machine` binary (axum)
+- `crates/ytp-corpus`: corpus bundles (`.tar.zst`) and corpus databases
+- `crates/ytp-bot`: Matrix and Discord chat bots
+- `crates/ytp-server`: the `ytp-machine` binary (axum server + `corpus`, `ytpmv`, `midi`, `bot`, `user` CLI subcommands)
+- `tools/text/export_data.py`: regenerates the vendored CMUdict/tables and test fixtures
 - `web/`: SvelteKit UI; `web/build` is embedded at compile time
 
 ## Run

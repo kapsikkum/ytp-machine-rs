@@ -165,6 +165,7 @@ pub fn resolve_text(
     let is_noise: Vec<bool> = full.iter().map(|t| t.noise).collect();
     let is_rev: Vec<bool> = full.iter().map(|t| t.reverse).collect();
     let shown: Vec<String> = full.iter().map(|t| t.shown.clone()).collect();
+    let notes: Vec<Option<ytp_text::Note>> = full.iter().map(|t| t.note.clone()).collect();
     let fx: Vec<EffectiveFx> = full.iter().map(|t| effective_fx(&t.fx)).collect();
 
     say("loading", 0, 1)?;
@@ -176,8 +177,10 @@ pub fn resolve_text(
     let mut voice: Option<String> = None;
     let mut pool = own.clone();
     let mut borrowed = false;
-    let mut mode = pool.splice_mode().to_string();
-    let mut units_cap = pool.max_units();
+    let mut mode = opts
+        .splice_mode
+        .map_or_else(|| pool.splice_mode().to_string(), |m| m.as_str().to_string());
+    let mut units_cap = opts.max_units.unwrap_or_else(|| pool.max_units());
     let mut tone_ctx = ToneCtx::new(opts.tone_match);
     let n = words.len();
     let mut i = 0;
@@ -214,8 +217,10 @@ pub fn resolve_text(
                 None => own.clone(),
             };
             borrowed = !Arc::ptr_eq(&pool, &own);
-            mode = pool.splice_mode().to_string();
-            units_cap = pool.max_units();
+            mode = opts
+                .splice_mode
+                .map_or_else(|| pool.splice_mode().to_string(), |m| m.as_str().to_string());
+            units_cap = opts.max_units.unwrap_or_else(|| pool.max_units());
             if let Some(ctx) = tone_ctx.as_mut() {
                 ctx.prev = None;
                 ctx.target = None;
@@ -223,6 +228,8 @@ pub fn resolve_text(
         }
         let seg_before = segments.len();
         let tok_before = report.tokens.len();
+        let tok_note = notes[i].clone();
+        let tok_vocode = opts.vocode || fx[i].vocode;
         let mut used_run = false;
         let mut cap = 1;
         let last_idx;
@@ -234,10 +241,14 @@ pub fn resolve_text(
                 report.tokens.push(TokenReport {
                     word: words[i].clone(),
                     status: "found".into(),
+                    note: tok_note.clone(),
+                    vocode: tok_vocode,
                     ..Default::default()
                 });
                 let mut seg = Segment::from_clip(&pool.clips[nz]);
                 seg.tok = Some(report.tokens.len() - 1);
+                seg.note = tok_note;
+                seg.vocode = tok_vocode;
                 segments.push(seg);
                 if is_rev[i] {
                     for s in &mut segments[seg_before..] {
@@ -262,6 +273,7 @@ pub fn resolve_text(
                 if ends[i + k]
                     || is_rev[i + k] != is_rev[i + k + 1]
                     || !full[i + k + 1].stretch.is_empty()
+                    || notes[i + k] != notes[i + k + 1]
                     || fx[i + k + 1] != fx[i]
                 {
                     rcap = k + 1;
@@ -272,6 +284,8 @@ pub fn resolve_text(
                 cap = rcap;
                 let seq = &pool.ordered_by_source[&src];
                 let mut merged = merged_run_clip(&pool, src, s, s + cap - 1);
+                merged.note = tok_note.clone();
+                merged.vocode = tok_vocode;
                 merged.subtitle_words = (0..cap)
                     .map(|k| {
                         let c = &pool.clips[seq[s + k]];
@@ -291,6 +305,8 @@ pub fn resolve_text(
                         word: w.clone(),
                         status: "run".into(),
                         clips: Some(pool.clips[seq[s + k]].id.into_iter().collect()),
+                        note: tok_note.clone(),
+                        vocode: tok_vocode,
                         ..Default::default()
                     });
                 }
@@ -331,12 +347,16 @@ pub fn resolve_text(
                     word: word.clone(),
                     status: "found".into(),
                     clips: Some(c.id.into_iter().collect()),
+                    note: tok_note.clone(),
+                    vocode: tok_vocode,
                     ..Default::default()
                 });
                 let tok = report.tokens.len() - 1;
                 let mut seg = Segment::from_clip(c);
                 seg.subtitle = Some(shown[i].clone());
                 seg.tok = Some(tok);
+                seg.note = tok_note.clone();
+                seg.vocode = tok_vocode;
                 if !full[i].stretch.is_empty() {
                     let mut held = stretch_word(&pool, vec![seg], word, &full[i].stretch, opts.stretch);
                     for p in &mut held {
@@ -366,12 +386,16 @@ pub fn resolve_text(
                             status: "spliced".into(),
                             clips: Some(ids),
                             approx,
+                            note: tok_note.clone(),
+                            vocode: tok_vocode,
                             ..Default::default()
                         });
                         let tok = report.tokens.len() - 1;
                         for u in &mut segs {
                             u.subtitle = Some(shown[i].clone());
                             u.tok = Some(tok);
+                            u.note = tok_note.clone();
+                            u.vocode = tok_vocode;
                         }
                         if !full[i].stretch.is_empty() {
                             segs = stretch_word(&pool, segs, word, &full[i].stretch, opts.stretch);
@@ -387,6 +411,8 @@ pub fn resolve_text(
                         report.tokens.push(TokenReport {
                             word: word.clone(),
                             status: "missing".into(),
+                            note: tok_note,
+                            vocode: tok_vocode,
                             ..Default::default()
                         });
                     }
@@ -477,4 +503,78 @@ pub fn resolve_text(
         }
     }
     Ok((segments, report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Clip;
+    use crate::options::SpliceMode;
+    use crate::NoAudio;
+    use ytp_text::Note;
+
+    #[test]
+    fn preserves_note_and_vocode_on_segments_and_tokens() {
+        let clip = |id: i64, word: &str, start: f64, end: f64| Clip {
+            id: Some(id),
+            source_id: 1,
+            word: word.to_string(),
+            start_time: start,
+            end_time: end,
+            source_file: "a.mp4".into(),
+            prev_end: None,
+            next_start: None,
+            bleed_risk: false,
+            edited: false,
+            tone: None,
+            phones: None,
+        };
+        let pool = Arc::new(Pool::from_words(
+            "t",
+            &[("splice_mode", "strict")],
+            vec![
+                ("hello".into(), vec![clip(1, "hello", 1.0, 1.4)]),
+                ("world".into(), vec![clip(2, "world", 2.0, 2.5)]),
+            ],
+        ));
+        let opts = GenerationOptions::from_json(&serde_json::json!({
+            "phrases": false,
+            "splice_mode": "loose",
+            "max_units": 12
+        }));
+        assert_eq!(opts.splice_mode, Some(SpliceMode::Loose));
+        assert_eq!(opts.max_units, Some(12));
+
+        let no_voices = |_: &str| None;
+        let audio = AudioCache::new(&NoAudio);
+        let rt = Runtime {
+            pool,
+            voices: &no_voices,
+            audio: &audio,
+            glitches: Vec::new(),
+        };
+        let mut rng = PyRandom::from_int(7);
+        let (segs, rep) = resolve_text(
+            "hello^+2 world^A3{vocode} blorp",
+            &opts,
+            &rt,
+            &mut rng,
+            &|_, _, _| true,
+        )
+        .unwrap();
+
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].note, Some(Note::Rel(2.0)));
+        assert!(!segs[0].vocode);
+        assert_eq!(segs[1].note, Some(Note::Abs(57.0)));
+        assert!(segs[1].vocode);
+
+        assert_eq!(rep.tokens.len(), 3);
+        assert_eq!(rep.tokens[0].note, Some(Note::Rel(2.0)));
+        assert!(!rep.tokens[0].vocode);
+        assert_eq!(rep.tokens[1].note, Some(Note::Abs(57.0)));
+        assert!(rep.tokens[1].vocode);
+        assert_eq!(rep.tokens[2].status, "missing");
+        assert!(rep.tokens[2].note.is_none());
+    }
 }

@@ -275,6 +275,84 @@ fn build_patches() -> Vec<Patch> {
         )
     });
     v.push(patch(
+        "sor2-bass",
+        "Streets of Rage 2 · Go Straight — Yuzo Koshiro punchy 90s house slap/sub FM bass",
+        4,
+        3,
+        1.15,
+        [
+            op(2.0, 0, 20, 31, 18, 8, 3, 12, 0),
+            op(1.0, 0, 4, 31, 9, 4, 2, 12, 0),
+            op(7.0, 1, 24, 31, 25, 15, 0, 14, 0),
+            op(1.0, 0, 10, 31, 20, 12, 4, 12, 0),
+        ],
+    ));
+    v.push(patch(
+        "s3k-ice-bass",
+        "Sonic 3 · Ice Cap — deep warm funky synth FM bass",
+        5,
+        4,
+        1.25,
+        [
+            op(1.0, 0, 18, 31, 12, 6, 2, 11, 0),
+            op(1.0, 0, 6, 31, 7, 3, 1, 11, 0),
+            op(1.0, 2, 8, 31, 7, 3, 1, 11, 0),
+            op(2.0, 6, 22, 31, 11, 5, 2, 11, 0),
+        ],
+    ));
+    v.push(patch(
+        "tf4-bass",
+        "Thunder Force IV · Metal Squad — gritty overdriven rock/metal FM pick bass",
+        0,
+        7,
+        0.95,
+        [
+            op(5.0, 1, 28, 31, 22, 10, 4, 13, 0),
+            op(2.0, 0, 22, 31, 15, 7, 3, 12, 0),
+            op(1.0, 2, 18, 31, 12, 5, 2, 12, 0),
+            op(1.0, 0, 4, 31, 9, 4, 2, 12, 0),
+        ],
+    ));
+    v.push(patch(
+        "cvb-bass",
+        "Castlevania: Bloodlines · Iron Blue — heavy dark gothic octave FM bass",
+        4,
+        5,
+        1.1,
+        [
+            op(1.0, 0, 16, 31, 10, 5, 2, 10, 0),
+            op(0.0, 0, 6, 31, 8, 3, 2, 10, 0),
+            op(3.0, 1, 22, 31, 14, 7, 3, 10, 0),
+            op(1.0, 1, 10, 31, 10, 4, 2, 10, 0),
+        ],
+    ));
+    v.push(patch(
+        "s1-green-bass",
+        "Sonic 1 · Green Hill — bouncy woody slap FM bass",
+        2,
+        2,
+        1.05,
+        [
+            op(6.0, 0, 26, 31, 26, 15, 0, 14, 0),
+            op(2.0, 1, 32, 31, 18, 9, 3, 13, 0),
+            op(1.0, 0, 18, 31, 14, 6, 3, 13, 0),
+            op(1.0, 0, 4, 31, 15, 10, 4, 13, 0),
+        ],
+    ));
+    v.push(patch(
+        "outrun-bass",
+        "OutRun · Magical Sound — driving bright arcade synth-pop FM bass",
+        3,
+        5,
+        1.2,
+        [
+            op(4.0, 0, 24, 31, 20, 9, 3, 12, 0),
+            op(2.0, 1, 22, 31, 16, 7, 2, 12, 0),
+            op(1.0, 3, 20, 31, 12, 5, 2, 12, 0),
+            op(1.0, 0, 4, 31, 11, 5, 2, 12, 0),
+        ],
+    ));
+    v.push(patch(
         "square-lead",
         "a square lead: odd harmonics only, like the handhelds",
         4,
@@ -452,6 +530,518 @@ fn build_patches() -> Vec<Patch> {
             ],
         )
     });
+
+    // ── Sonic the Hedgehog 2 ─────────────────────────────────────────────────
+    v.push(Patch {
+        base_hz: 58.0,
+        bend: 34.0,
+        bend_time: 0.009,
+        ..patch(
+            "s2-kick",
+            "Sonic 2: tight FM kick with a punchy transient click",
+            0,
+            2,
+            0.88,
+            [
+                op(3.0, 0, 34, 31, 28, 15, 0, 14, 0),
+                op(1.0, 0, 44, 31, 26, 8, 22, 14, 0),
+                op(1.0, 0, 28, 31, 24, 12, 24, 14, 0),
+                op(1.0, 0, 2, 31, 19, 15, 0, 12, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 210.0,
+        ..patch(
+            "s2-snare",
+            "Sonic 2: crunchy 8.3 kHz DAC snare with tight chest snap",
+            4,
+            7,
+            1.9,
+            [
+                op(15.0, 0, 22, 31, 24, 15, 0, 12, 0),
+                op(14.0, 0, 10, 31, 17, 15, 0, 12, 0),
+                op(11.0, 0, 26, 31, 26, 15, 0, 12, 0),
+                op(13.0, 0, 14, 31, 17, 15, 0, 12, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 920.0,
+        ..patch(
+            "s2-hat",
+            "Sonic 2: gritty 8.3 kHz DAC closed hi-hat, crisp and dry",
+            4,
+            7,
+            2.9,
+            [
+                op(15.0, 0, 20, 31, 25, 15, 0, 15, 0),
+                op(13.0, 0, 16, 31, 21, 15, 0, 15, 0),
+                op(14.0, 0, 24, 31, 25, 15, 0, 15, 0),
+                op(15.0, 0, 18, 31, 21, 15, 0, 15, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 155.0,
+        bend: 18.0,
+        bend_time: 0.024,
+        ..patch(
+            "s2-tom",
+            "Sonic 2: snappy FM tom with bright Casino Night ring",
+            1,
+            3,
+            1.15,
+            [
+                op(3.0, 1, 30, 31, 24, 10, 16, 12, 0),
+                op(1.0, 0, 36, 31, 22, 8, 18, 12, 0),
+                op(2.0, 2, 32, 31, 20, 6, 14, 12, 0),
+                op(1.0, 0, 4, 31, 17, 15, 0, 11, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 1150.0,
+        ..patch(
+            "s2-cymbal",
+            "Sonic 2: crunchy 8.3 kHz DAC crash cymbal with metallic shimmer",
+            4,
+            7,
+            2.4,
+            [
+                op(15.0, 0, 24, 31, 16, 15, 0, 6, 0),
+                op(14.0, 0, 14, 31, 13, 15, 0, 5, 0),
+                op(13.0, 0, 28, 31, 16, 15, 0, 6, 0),
+                op(11.0, 0, 18, 31, 13, 15, 0, 5, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 520.0,
+        bend: 4.0,
+        bend_time: 0.008,
+        ..patch(
+            "s2-perc",
+            "Sonic 2: bright FM woodblock and synth-clave tick",
+            4,
+            3,
+            2.35,
+            [
+                op(7.0, 1, 24, 31, 26, 15, 0, 15, 0),
+                op(3.0, 0, 10, 31, 22, 15, 0, 14, 0),
+                op(11.0, 2, 28, 31, 26, 15, 0, 15, 0),
+                op(5.0, 0, 14, 31, 22, 15, 0, 14, 0),
+            ],
+        )
+    });
+
+    // ── Sonic 3 & Knuckles ───────────────────────────────────────────────────
+    v.push(Patch {
+        base_hz: 52.0,
+        ..patch(
+            "s3k-kick",
+            "Sonic 3 & Knuckles: heavy 11 kHz DAC go-go sub kick",
+            0,
+            0,
+            0.9,
+            [
+                op(1.0, 0, 40, 31, 26, 4, 20, 12, 0),
+                op(1.0, 0, 64, 31, 31, 15, 31, 15, 0),
+                op(1.0, 0, 64, 31, 31, 15, 31, 15, 0),
+                op(1.0, 0, 2, 31, 18, 15, 0, 10, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 225.0,
+        ..patch(
+            "s3k-snare",
+            "Sonic 3 & Knuckles: New Jack Swing 11 kHz gated DAC snare",
+            4,
+            7,
+            1.95,
+            [
+                op(15.0, 0, 22, 31, 24, 15, 0, 12, 0),
+                op(14.0, 0, 10, 31, 17, 15, 0, 12, 0),
+                op(11.0, 0, 26, 31, 26, 15, 0, 12, 0),
+                op(13.0, 0, 14, 31, 17, 15, 0, 12, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 980.0,
+        ..patch(
+            "s3k-hat",
+            "Sonic 3 & Knuckles: tight hip-hop 11 kHz DAC closed hi-hat",
+            4,
+            7,
+            2.95,
+            [
+                op(15.0, 0, 20, 31, 24, 15, 0, 15, 0),
+                op(13.0, 0, 16, 31, 20, 15, 0, 15, 0),
+                op(14.0, 0, 24, 31, 24, 15, 0, 15, 0),
+                op(15.0, 0, 18, 31, 20, 15, 0, 15, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 120.0,
+        bend: 20.0,
+        bend_time: 0.032,
+        ..patch(
+            "s3k-tom",
+            "Sonic 3 & Knuckles: deep Ice Cap resonant FM floor tom",
+            0,
+            2,
+            1.12,
+            [
+                op(2.0, 0, 32, 31, 21, 5, 14, 12, 0),
+                op(1.0, 1, 48, 31, 24, 10, 20, 12, 0),
+                op(1.0, 0, 36, 31, 19, 6, 12, 12, 0),
+                op(1.0, 0, 4, 31, 15, 15, 0, 10, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 1220.0,
+        ..patch(
+            "s3k-cymbal",
+            "Sonic 3 & Knuckles: bright 11 kHz DAC splash crash cymbal",
+            4,
+            7,
+            2.45,
+            [
+                op(15.0, 0, 24, 31, 16, 15, 0, 6, 0),
+                op(14.0, 0, 14, 31, 13, 15, 0, 5, 0),
+                op(13.0, 0, 28, 31, 16, 15, 0, 6, 0),
+                op(11.0, 0, 18, 31, 13, 15, 0, 5, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 460.0,
+        ..patch(
+            "s3k-perc",
+            "Sonic 3 & Knuckles: Flying Battery 11 kHz DAC clap-rim burst",
+            4,
+            6,
+            2.5,
+            [
+                op(15.0, 0, 26, 31, 24, 15, 0, 15, 0),
+                op(9.0, 0, 16, 31, 20, 15, 0, 15, 0),
+                op(12.0, 0, 30, 31, 24, 15, 0, 15, 0),
+                op(7.0, 0, 20, 31, 20, 15, 0, 15, 0),
+            ],
+        )
+    });
+
+    // ── Streets of Rage 2 ────────────────────────────────────────────────────
+    v.push(Patch {
+        base_hz: 50.0,
+        ..patch(
+            "sor2-kick",
+            "Streets of Rage 2: Yuzo Koshiro 13.8 kHz club DAC sub kick",
+            0,
+            0,
+            0.95,
+            [
+                op(1.0, 0, 40, 31, 26, 4, 20, 12, 0),
+                op(1.0, 0, 64, 31, 31, 15, 31, 15, 0),
+                op(1.0, 0, 64, 31, 31, 15, 31, 15, 0),
+                op(1.0, 0, 2, 31, 18, 15, 0, 10, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 205.0,
+        ..patch(
+            "sor2-snare",
+            "Streets of Rage 2: crisp 13.8 kHz house DAC snare-clap",
+            4,
+            7,
+            2.0,
+            [
+                op(15.0, 0, 22, 31, 24, 15, 0, 12, 0),
+                op(14.0, 0, 10, 31, 17, 15, 0, 12, 0),
+                op(11.0, 0, 26, 31, 26, 15, 0, 12, 0),
+                op(13.0, 0, 14, 31, 17, 15, 0, 12, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 1050.0,
+        ..patch(
+            "sor2-hat",
+            "Streets of Rage 2: razor-sharp 13.8 kHz techno DAC hi-hat",
+            4,
+            7,
+            3.0,
+            [
+                op(15.0, 0, 20, 31, 24, 15, 0, 15, 0),
+                op(13.0, 0, 16, 31, 20, 15, 0, 15, 0),
+                op(14.0, 0, 24, 31, 24, 15, 0, 15, 0),
+                op(15.0, 0, 18, 31, 20, 15, 0, 15, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 142.0,
+        bend: 16.0,
+        bend_time: 0.028,
+        ..patch(
+            "sor2-tom",
+            "Streets of Rage 2: punchy FM club synth tom",
+            2,
+            4,
+            1.22,
+            [
+                op(1.0, 0, 26, 31, 22, 7, 15, 12, 0),
+                op(2.0, 1, 34, 31, 24, 10, 16, 12, 0),
+                op(1.0, 2, 28, 31, 20, 6, 14, 12, 0),
+                op(1.0, 0, 5, 31, 16, 15, 0, 11, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 1300.0,
+        ..patch(
+            "sor2-cymbal",
+            "Streets of Rage 2: shimmering 13.8 kHz techno ride-crash DAC",
+            4,
+            7,
+            2.45,
+            [
+                op(15.0, 0, 24, 31, 16, 15, 0, 6, 0),
+                op(14.0, 0, 14, 31, 13, 15, 0, 5, 0),
+                op(13.0, 0, 28, 31, 16, 15, 0, 6, 0),
+                op(11.0, 0, 18, 31, 13, 15, 0, 5, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 640.0,
+        bend: 0.0,
+        bend_time: 0.008,
+        ..patch(
+            "sor2-perc",
+            "Streets of Rage 2: metallic FM 808-style cowbell",
+            4,
+            1,
+            2.1,
+            [
+                op(5.0, 3, 22, 31, 20, 8, 14, 13, 0),
+                op(1.0, 0, 8, 31, 17, 6, 14, 12, 0),
+                op(7.0, 6, 26, 31, 22, 9, 15, 13, 0),
+                op(1.5, 2, 12, 31, 18, 7, 14, 12, 0),
+            ],
+        )
+    });
+
+    // ── Thunder Force IV ─────────────────────────────────────────────────────
+    v.push(Patch {
+        base_hz: 62.0,
+        ..patch(
+            "tf4-kick",
+            "Thunder Force IV: clicky 15.6 kHz metal double-bass DAC kick",
+            0,
+            0,
+            0.92,
+            [
+                op(1.0, 0, 40, 31, 26, 4, 20, 12, 0),
+                op(1.0, 0, 64, 31, 31, 15, 31, 15, 0),
+                op(1.0, 0, 64, 31, 31, 15, 31, 15, 0),
+                op(1.0, 0, 2, 31, 18, 15, 0, 10, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 240.0,
+        ..patch(
+            "tf4-snare",
+            "Thunder Force IV: massive 15.6 kHz gated stadium metal DAC snare",
+            4,
+            7,
+            2.05,
+            [
+                op(15.0, 0, 22, 31, 24, 15, 0, 12, 0),
+                op(14.0, 0, 10, 31, 17, 15, 0, 12, 0),
+                op(11.0, 0, 26, 31, 26, 15, 0, 12, 0),
+                op(13.0, 0, 14, 31, 17, 15, 0, 12, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 1120.0,
+        ..patch(
+            "tf4-hat",
+            "Thunder Force IV: aggressive bright 15.6 kHz metal DAC hi-hat",
+            4,
+            7,
+            3.05,
+            [
+                op(15.0, 0, 20, 31, 24, 15, 0, 15, 0),
+                op(13.0, 0, 16, 31, 20, 15, 0, 15, 0),
+                op(14.0, 0, 24, 31, 24, 15, 0, 15, 0),
+                op(15.0, 0, 18, 31, 20, 15, 0, 15, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 175.0,
+        bend: 24.0,
+        bend_time: 0.022,
+        ..patch(
+            "tf4-tom",
+            "Thunder Force IV: screaming hard-rock FM rack tom",
+            3,
+            5,
+            1.28,
+            [
+                op(4.0, 2, 24, 31, 25, 11, 16, 13, 0),
+                op(1.0, 0, 28, 31, 20, 7, 14, 12, 0),
+                op(2.0, 3, 24, 31, 22, 9, 15, 12, 0),
+                op(1.0, 0, 4, 31, 16, 15, 0, 11, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 1400.0,
+        ..patch(
+            "tf4-cymbal",
+            "Thunder Force IV: bright 15.6 kHz metal china-crash DAC cymbal",
+            4,
+            7,
+            2.5,
+            [
+                op(15.0, 0, 24, 31, 16, 15, 0, 6, 0),
+                op(14.0, 0, 14, 31, 13, 15, 0, 5, 0),
+                op(13.0, 0, 28, 31, 16, 15, 0, 6, 0),
+                op(11.0, 0, 18, 31, 13, 15, 0, 5, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 780.0,
+        bend: 7.0,
+        bend_time: 0.006,
+        ..patch(
+            "tf4-perc",
+            "Thunder Force IV: high-energy FM metal bell and rim ping",
+            5,
+            4,
+            2.65,
+            [
+                op(7.0, 2, 20, 31, 24, 10, 16, 14, 0),
+                op(2.0, 0, 12, 31, 21, 15, 0, 14, 0),
+                op(5.0, 3, 18, 31, 23, 15, 0, 14, 0),
+                op(11.0, 5, 22, 31, 25, 15, 0, 14, 0),
+            ],
+        )
+    });
+
+    // ── Castlevania: Bloodlines ──────────────────────────────────────────────
+    v.push(Patch {
+        base_hz: 48.0,
+        bend: 26.0,
+        bend_time: 0.016,
+        ..patch(
+            "cvb-kick",
+            "Castlevania: Bloodlines: heavy gothic FM kick with woody weight",
+            0,
+            3,
+            0.92,
+            [
+                op(2.0, 1, 32, 31, 24, 6, 18, 12, 0),
+                op(1.0, 0, 42, 31, 24, 8, 20, 12, 0),
+                op(1.0, 0, 36, 31, 22, 10, 18, 12, 0),
+                op(1.0, 0, 3, 31, 16, 15, 0, 10, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 185.0,
+        ..patch(
+            "cvb-snare",
+            "Castlevania: Bloodlines: cavernous 12 kHz gothic hall DAC snare",
+            4,
+            7,
+            1.9,
+            [
+                op(15.0, 0, 22, 31, 24, 15, 0, 12, 0),
+                op(14.0, 0, 10, 31, 17, 15, 0, 12, 0),
+                op(11.0, 0, 26, 31, 26, 15, 0, 12, 0),
+                op(13.0, 0, 14, 31, 17, 15, 0, 12, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 840.0,
+        ..patch(
+            "cvb-hat",
+            "Castlevania: Bloodlines: dark crisp 12 kHz DAC hi-hat",
+            4,
+            7,
+            2.85,
+            [
+                op(15.0, 0, 20, 31, 24, 15, 0, 15, 0),
+                op(13.0, 0, 16, 31, 20, 15, 0, 15, 0),
+                op(14.0, 0, 24, 31, 24, 15, 0, 15, 0),
+                op(15.0, 0, 18, 31, 20, 15, 0, 15, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 105.0,
+        bend: 12.0,
+        bend_time: 0.04,
+        ..patch(
+            "cvb-tom",
+            "Castlevania: Bloodlines: booming timpani-like gothic FM tom",
+            1,
+            4,
+            1.18,
+            [
+                op(1.0, 0, 28, 31, 18, 4, 10, 9, 0),
+                op(2.0, 2, 34, 31, 20, 6, 12, 9, 0),
+                op(1.0, 1, 30, 31, 16, 5, 10, 9, 0),
+                op(1.0, 0, 4, 31, 13, 12, 8, 8, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 1020.0,
+        ..patch(
+            "cvb-cymbal",
+            "Castlevania: Bloodlines: dark 12 kHz gothic gong-crash DAC",
+            4,
+            7,
+            2.38,
+            [
+                op(15.0, 0, 24, 31, 16, 15, 0, 6, 0),
+                op(14.0, 0, 14, 31, 13, 15, 0, 5, 0),
+                op(13.0, 0, 28, 31, 16, 15, 0, 6, 0),
+                op(11.0, 0, 18, 31, 13, 15, 0, 5, 0),
+            ],
+        )
+    });
+    v.push(Patch {
+        base_hz: 360.0,
+        bend: 2.0,
+        bend_time: 0.01,
+        ..patch(
+            "cvb-perc",
+            "Castlevania: Bloodlines: dry baroque FM woodblock-castanet",
+            4,
+            2,
+            2.25,
+            [
+                op(6.0, 1, 24, 31, 27, 15, 0, 15, 0),
+                op(2.0, 0, 8, 31, 23, 15, 0, 15, 0),
+                op(9.0, 3, 28, 31, 26, 15, 0, 15, 0),
+                op(4.0, 0, 12, 31, 23, 15, 0, 15, 0),
+            ],
+        )
+    });
     v
 }
 
@@ -462,9 +1052,62 @@ pub const DRUMS: &[(&str, &str)] = &[
     ("toms", "md-tom"),
     ("cymbals", "md-cymbal"),
     ("perc", "md-perc"),
+    ("kick", "s2-kick"),
+    ("snare", "s2-snare"),
+    ("hats", "s2-hat"),
+    ("toms", "s2-tom"),
+    ("cymbals", "s2-cymbal"),
+    ("perc", "s2-perc"),
+    ("kick", "s3k-kick"),
+    ("snare", "s3k-snare"),
+    ("hats", "s3k-hat"),
+    ("toms", "s3k-tom"),
+    ("cymbals", "s3k-cymbal"),
+    ("perc", "s3k-perc"),
+    ("kick", "sor2-kick"),
+    ("snare", "sor2-snare"),
+    ("hats", "sor2-hat"),
+    ("toms", "sor2-tom"),
+    ("cymbals", "sor2-cymbal"),
+    ("perc", "sor2-perc"),
+    ("kick", "tf4-kick"),
+    ("snare", "tf4-snare"),
+    ("hats", "tf4-hat"),
+    ("toms", "tf4-tom"),
+    ("cymbals", "tf4-cymbal"),
+    ("perc", "tf4-perc"),
+    ("kick", "cvb-kick"),
+    ("snare", "cvb-snare"),
+    ("hats", "cvb-hat"),
+    ("toms", "cvb-tom"),
+    ("cymbals", "cvb-cymbal"),
+    ("perc", "cvb-perc"),
 ];
 
-pub const SAMPLED_DRUMS: [&str; 3] = ["md-snare", "md-hat", "md-cymbal"];
+pub const SAMPLED_DRUMS: &[&str] = &[
+    "md-snare",
+    "md-hat",
+    "md-cymbal",
+    "s2-snare",
+    "s2-hat",
+    "s2-cymbal",
+    "s3k-kick",
+    "s3k-snare",
+    "s3k-hat",
+    "s3k-cymbal",
+    "s3k-perc",
+    "sor2-kick",
+    "sor2-snare",
+    "sor2-hat",
+    "sor2-cymbal",
+    "tf4-kick",
+    "tf4-snare",
+    "tf4-hat",
+    "tf4-cymbal",
+    "cvb-snare",
+    "cvb-hat",
+    "cvb-cymbal",
+];
 
 /// Four whole cycles of phase is the chip's deepest modulation. 14-bit signed output.
 fn fm_op(phase: &[f64], env: &[f64], modulator: Option<&[f64]>) -> Vec<f64> {
@@ -654,6 +1297,112 @@ fn band_noise(n: usize, sr: f64, lo: f64, hi: f64, seed: u64) -> Vec<f64> {
     y.iter().map(|v| v / peak).collect()
 }
 
+fn synth_kick_sample(
+    n: usize,
+    srf: f64,
+    base_hz: f64,
+    sweep_hz: f64,
+    sweep_tau: f64,
+    body_tau: f64,
+    click_hz: f64,
+    click_tau: f64,
+    click_amp: f64,
+) -> Vec<f64> {
+    let mut cum = 0.0f64;
+    (0..n)
+        .map(|i| {
+            let t = i as f64 / srf;
+            cum += base_hz + sweep_hz * (-t / sweep_tau).exp();
+            let sub = (2.0 * PI * cum / srf).sin() * (-t / body_tau).exp();
+            let click = (2.0 * PI * click_hz * t).sin() * (-t / click_tau).exp();
+            sub + click_amp * click
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synth_snare_sample(
+    n: usize,
+    srf: f64,
+    body_hz: f64,
+    sweep_hz: f64,
+    sweep_tau: f64,
+    body_tau: f64,
+    body_mix: f64,
+    lo: f64,
+    hi: f64,
+    seed: u64,
+    fast_tau: f64,
+    slow_tau: f64,
+    fast_mix: f64,
+    slow_mix: f64,
+    gate_at: Option<f64>,
+) -> Vec<f64> {
+    let wires = band_noise(n, srf, lo, hi, seed);
+    let mut cum = 0.0f64;
+    (0..n)
+        .map(|i| {
+            let t = i as f64 / srf;
+            cum += body_hz + sweep_hz * (-t / sweep_tau).exp();
+            let body = (2.0 * PI * cum / srf).sin() * (-t / body_tau).exp();
+            let mut env = fast_mix * (-t / fast_tau).exp() + slow_mix * (-t / slow_tau).exp();
+            if let Some(gt) = gate_at {
+                if t < gt {
+                    env = env.max(0.55);
+                } else {
+                    env *= (-(t - gt) / 0.018).exp();
+                }
+            }
+            body_mix * body + wires[i] * env
+        })
+        .collect()
+}
+
+fn synth_hat_sample(
+    n: usize,
+    srf: f64,
+    lo: f64,
+    hi: f64,
+    seed: u64,
+    decay: f64,
+    metallic_hz: &[f64],
+    metallic_mix: f64,
+) -> Vec<f64> {
+    let noise = band_noise(n, srf, lo, hi, seed);
+    (0..n)
+        .map(|i| {
+            let t = i as f64 / srf;
+            let ring = if metallic_hz.is_empty() {
+                0.0
+            } else {
+                metallic_hz.iter().map(|hz| (2.0 * PI * hz * t).sin()).sum::<f64>() / metallic_hz.len() as f64
+            };
+            (noise[i] + metallic_mix * ring) * (-t / decay).exp()
+        })
+        .collect()
+}
+
+fn synth_cymbal_sample(
+    n: usize,
+    srf: f64,
+    lo: f64,
+    hi: f64,
+    seed: u64,
+    freqs: &[f64],
+    ring_mix: f64,
+    fast_tau: f64,
+    slow_tau: f64,
+) -> Vec<f64> {
+    let noise = band_noise(n, srf, lo, hi, seed);
+    (0..n)
+        .map(|i| {
+            let t = i as f64 / srf;
+            let ring = freqs.iter().map(|hz| (2.0 * PI * hz * t).sin()).sum::<f64>() / freqs.len() as f64;
+            (noise[i] + ring_mix * ring) * (0.35 * (-t / fast_tau).exp() + 0.65 * (-t / slow_tau).exp())
+        })
+        .collect()
+}
+
 fn drum_sample(name: &str, sr: u32) -> std::sync::Arc<Vec<f32>> {
     static CACHE: OnceLock<Mutex<HashMap<(String, u32), std::sync::Arc<Vec<f32>>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -688,7 +1437,95 @@ fn drum_sample(name: &str, sr: u32) -> std::sync::Arc<Vec<f32>> {
             let y = (0..n).map(|i| noise[i] * (-(i as f64 / srf) / 0.022).exp()).collect();
             (n, y)
         }
-        _ => {
+        "s2-snare" => {
+            let n = (0.26 * srf) as usize;
+            (n, synth_snare_sample(n, srf, 195.0, 135.0, 0.008, 0.036, 0.72, 1300.0, 7800.0, 21, 0.010, 0.068, 0.65, 0.60, None))
+        }
+        "s2-hat" => {
+            let n = (0.09 * srf) as usize;
+            (n, synth_hat_sample(n, srf, 7000.0, 15000.0, 22, 0.016, &[5200.0, 7800.0], 0.14))
+        }
+        "s2-cymbal" => {
+            let n = (0.85 * srf) as usize;
+            (n, synth_cymbal_sample(n, srf, 2800.0, 13500.0, 23, &[2900.0, 4410.0, 6180.0], 0.22, 0.025, 0.30))
+        }
+        "s3k-kick" => {
+            let n = (0.24 * srf) as usize;
+            (n, synth_kick_sample(n, srf, 48.0, 132.0, 0.014, 0.095, 1900.0, 0.003, 0.35))
+        }
+        "s3k-snare" => {
+            let n = (0.28 * srf) as usize;
+            (n, synth_snare_sample(n, srf, 210.0, 150.0, 0.009, 0.042, 0.68, 1800.0, 11000.0, 31, 0.014, 0.075, 0.70, 0.65, Some(0.085)))
+        }
+        "s3k-hat" => {
+            let n = (0.10 * srf) as usize;
+            (n, synth_hat_sample(n, srf, 7500.0, 16500.0, 32, 0.019, &[6100.0, 9200.0], 0.12))
+        }
+        "s3k-cymbal" => {
+            let n = (0.95 * srf) as usize;
+            (n, synth_cymbal_sample(n, srf, 3600.0, 15500.0, 33, &[3600.0, 5240.0, 7110.0], 0.20, 0.020, 0.34))
+        }
+        "s3k-perc" => {
+            let n = (0.20 * srf) as usize;
+            let clap = band_noise(n, srf, 1200.0, 9500.0, 34);
+            let y = (0..n)
+                .map(|i| {
+                    let t = i as f64 / srf;
+                    let burst = [0.0, 0.011, 0.022]
+                        .iter()
+                        .map(|&d| if t >= d { (-(t - d) / 0.009).exp() } else { 0.0 })
+                        .sum::<f64>();
+                    let rim = (2.0 * PI * 1180.0 * t).sin() * (-t / 0.012).exp();
+                    clap[i] * (0.55 * burst + 0.45 * (-t / 0.042).exp()) + 0.45 * rim
+                })
+                .collect();
+            (n, y)
+        }
+        "sor2-kick" => {
+            let n = (0.32 * srf) as usize;
+            (n, synth_kick_sample(n, srf, 45.0, 105.0, 0.018, 0.135, 1450.0, 0.004, 0.28))
+        }
+        "sor2-snare" => {
+            let n = (0.30 * srf) as usize;
+            (n, synth_snare_sample(n, srf, 190.0, 120.0, 0.011, 0.048, 0.58, 1600.0, 12500.0, 41, 0.016, 0.092, 0.60, 0.78, None))
+        }
+        "sor2-hat" => {
+            let n = (0.14 * srf) as usize;
+            (n, synth_hat_sample(n, srf, 8000.0, 17500.0, 42, 0.028, &[6800.0, 10300.0], 0.16))
+        }
+        "sor2-cymbal" => {
+            let n = (1.05 * srf) as usize;
+            (n, synth_cymbal_sample(n, srf, 3800.0, 16500.0, 43, &[4120.0, 5890.0, 8130.0], 0.24, 0.028, 0.44))
+        }
+        "tf4-kick" => {
+            let n = (0.20 * srf) as usize;
+            (n, synth_kick_sample(n, srf, 56.0, 140.0, 0.008, 0.068, 3200.0, 0.0025, 0.62))
+        }
+        "tf4-snare" => {
+            let n = (0.34 * srf) as usize;
+            (n, synth_snare_sample(n, srf, 215.0, 165.0, 0.010, 0.052, 0.66, 1500.0, 13500.0, 51, 0.018, 0.110, 0.75, 0.85, Some(0.125)))
+        }
+        "tf4-hat" => {
+            let n = (0.13 * srf) as usize;
+            (n, synth_hat_sample(n, srf, 8500.0, 18000.0, 52, 0.024, &[7100.0, 10900.0, 13200.0], 0.22))
+        }
+        "tf4-cymbal" => {
+            let n = (1.15 * srf) as usize;
+            (n, synth_cymbal_sample(n, srf, 3400.0, 17000.0, 53, &[3480.0, 5110.0, 7420.0, 9650.0], 0.28, 0.032, 0.48))
+        }
+        "cvb-snare" => {
+            let n = (0.36 * srf) as usize;
+            (n, synth_snare_sample(n, srf, 155.0, 95.0, 0.013, 0.062, 0.74, 1100.0, 8500.0, 61, 0.015, 0.115, 0.50, 0.82, None))
+        }
+        "cvb-hat" => {
+            let n = (0.11 * srf) as usize;
+            (n, synth_hat_sample(n, srf, 5800.0, 13500.0, 62, 0.020, &[4650.0, 6920.0], 0.15))
+        }
+        "cvb-cymbal" => {
+            let n = (1.10 * srf) as usize;
+            (n, synth_cymbal_sample(n, srf, 2400.0, 13000.0, 63, &[2410.0, 3690.0, 5180.0], 0.26, 0.035, 0.46))
+        }
+        "md-cymbal" | _ => {
             let n = (1.1 * srf) as usize;
             let noise = band_noise(n, srf, 3200.0, 15000.0, 13);
             let y = (0..n)
@@ -717,12 +1554,28 @@ fn drum_sample(name: &str, sr: u32) -> std::sync::Arc<Vec<f32>> {
     arc
 }
 
+fn sample_dac_rate(name: &str) -> f64 {
+    if name.starts_with("s2-") {
+        8300.0
+    } else if name.starts_with("s3k-") {
+        11000.0
+    } else if name.starts_with("sor2-") {
+        13800.0
+    } else if name.starts_with("tf4-") {
+        15600.0
+    } else if name.starts_with("cvb-") {
+        12000.0
+    } else {
+        DAC_RATE
+    }
+}
+
 fn play_sample(name: &str, dur: f64, sr: u32, level: f64, tail: f64) -> Vec<f32> {
     let y = drum_sample(name, sr);
     let n = y.len().min((util::py_round((dur + tail.max(0.0)) * sr as f64).max(2)) as usize);
     let lv = f32c(level.clamp(0.0, 1.0));
     let scaled: Vec<f32> = y[..n].iter().map(|v| *v * lv).collect();
-    let mut out = dac(&scaled, DAC_RATE, sr, LADDER_GAP);
+    let mut out = dac(&scaled, sample_dac_rate(name), sr, LADDER_GAP);
     let edge = out.len().min((0.004 * sr as f64) as usize);
     if n < y.len() && edge > 1 {
         util::fade_tail_f32(&mut out, edge);
@@ -827,4 +1680,131 @@ pub fn patch_for(role: &str, program: Option<u8>) -> &'static Patch {
 #[allow(dead_code)]
 fn _unused(_: C64) -> C64 {
     cdiv(C64::new(1.0, 0.0), C64::new(1.0, 0.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GAME_KITS: &[(&str, &str)] = &[
+        ("s2", "Sonic 2"),
+        ("s3k", "Sonic 3 & Knuckles"),
+        ("sor2", "Streets of Rage 2"),
+        ("tf4", "Thunder Force IV"),
+        ("cvb", "Castlevania: Bloodlines"),
+    ];
+    const ROLES: &[(&str, &str)] = &[
+        ("kick", "kick"),
+        ("snare", "snare"),
+        ("hats", "hat"),
+        ("toms", "tom"),
+        ("cymbals", "cymbal"),
+        ("perc", "perc"),
+    ];
+
+    #[test]
+    fn game_drum_kits_render_distinct_non_silent_audio() {
+        assert_eq!(DRUMS.len(), 36);
+        assert_eq!(
+            &DRUMS[..6],
+            &[
+                ("kick", "md-kick"),
+                ("snare", "md-snare"),
+                ("hats", "md-hat"),
+                ("toms", "md-tom"),
+                ("cymbals", "md-cymbal"),
+                ("perc", "md-perc"),
+            ]
+        );
+        for (group, md_name) in &DRUMS[..6] {
+            assert_eq!(patch_for(&format!("drums:{group}"), None).name, *md_name);
+        }
+
+        let sr = 44100;
+        let mut features: Vec<(String, f64, f64)> = Vec::new();
+        for &(prefix, game_label) in GAME_KITS {
+            for &(group, suffix) in ROLES {
+                let name = format!("{prefix}-{suffix}");
+                let p = patch_by_name(&name).unwrap_or_else(|| panic!("missing patch {name}"));
+                assert!(p.base_hz != 0.0, "{name} has zero base_hz");
+                assert!(
+                    p.about.contains(game_label),
+                    "{name} about ({:?}) missing {game_label}",
+                    p.about
+                );
+                assert!(DRUMS.contains(&(group, p.name)), "{name} missing from DRUMS");
+
+                let y = render_note(p, 440.0, 0.18, sr, 0.85, 0.18);
+                assert!(!y.is_empty(), "{name} rendered empty");
+                assert!(y.iter().all(|v| v.is_finite()), "{name} produced non-finite sample");
+
+                let rms = (y.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / y.len() as f64).sqrt();
+                assert!(rms > 0.005, "{name} is too quiet/silent: rms={rms}");
+
+                let zcr = y
+                    .windows(2)
+                    .filter(|w| (w[0] >= 0.0) != (w[1] >= 0.0))
+                    .count() as f64
+                    / (y.len().max(2) - 1) as f64;
+                features.push((name, rms, zcr));
+            }
+        }
+        assert_eq!(features.len(), 30);
+
+        // Every one of the 30 patches must be distinct in (rms, zcr) space.
+        for i in 0..features.len() {
+            for j in (i + 1)..features.len() {
+                let (ref ni, ri, zi) = features[i];
+                let (ref nj, rj, zj) = features[j];
+                let diff = (ri - rj).abs() + (zi - zj).abs();
+                assert!(
+                    diff > 1e-3,
+                    "{ni} (rms={ri:.4}, zcr={zi:.4}) and {nj} (rms={rj:.4}, zcr={zj:.4}) too similar"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn game_bass_patches_render_distinct_non_silent_audio_at_110hz() {
+        const BASSES: &[&str] = &[
+            "sor2-bass",
+            "s3k-ice-bass",
+            "tf4-bass",
+            "cvb-bass",
+            "s1-green-bass",
+            "outrun-bass",
+        ];
+        let sr = 44100;
+        let mut features: Vec<(&str, f64, f64)> = Vec::new();
+        for &name in BASSES {
+            let p = patch_by_name(name).unwrap_or_else(|| panic!("missing bass patch {name}"));
+            assert_eq!(p.base_hz, 0.0, "{name} should be melodic (base_hz == 0.0)");
+            assert!(DRUMS.iter().all(|(_, d)| *d != name), "{name} should not be in DRUMS");
+
+            let y = render_note(p, 110.0, 0.25, sr, 0.85, 0.18);
+            assert!(!y.is_empty(), "{name} rendered empty");
+            assert!(y.iter().all(|v| v.is_finite()), "{name} produced non-finite sample");
+            let rms = (y.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / y.len() as f64).sqrt();
+            assert!(rms > 0.02, "{name} too quiet: rms={rms}");
+            let zcr = y
+                .windows(2)
+                .filter(|w| (w[0] >= 0.0) != (w[1] >= 0.0))
+                .count() as f64
+                / (y.len().max(2) - 1) as f64;
+            features.push((name, rms, zcr));
+        }
+
+        for i in 0..features.len() {
+            for j in (i + 1)..features.len() {
+                let (ni, ri, zi) = features[i];
+                let (nj, rj, zj) = features[j];
+                let diff = (ri - rj).abs() + (zi - zj).abs();
+                assert!(
+                    diff > 1e-3,
+                    "{ni} (rms={ri:.4}, zcr={zi:.4}) and {nj} (rms={rj:.4}, zcr={zj:.4}) too similar"
+                );
+            }
+        }
+    }
 }

@@ -4,19 +4,19 @@
   import { api, ApiError, errorText, type PreviewInfo } from '#lib/api.ts';
   import { can } from '#lib/auth.ts';
   import { ProjectHistory } from '#lib/history.ts';
-  import { mixOf, projectDuration, toTimelineTracks, type ClipNote, type Effect, type Place, type Project, type ProjectClip, type ProjectMeta, type ProjectTrack, type StoredProject } from '#lib/project.ts';
+  import { clipLabel, hasPicture, mixOf, projectDuration, toTimelineTracks, type ClipNote, type Effect, type Place, type Project, type ProjectClip, type ProjectMeta, type ProjectTrack, type StoredProject } from '#lib/project.ts';
   import { persisted } from '#lib/store.ts';
-  import { MIN_CLIP, canSplitClip, clampMidiPitch, gapAround, mediaClipFor, midiNoteName, nextClipId, noteClipFor, roomAt, splitClipAt } from '#lib/studio.ts';
+  import { MIN_CLIP, canSplitClip, clampMidiPitch, cleanLabel, gapAround, mediaClipFor, mediaCompatibility, midiNoteName, nextClipId, noteClipFor, roomAt, round6, splitClipAt } from '#lib/studio.ts';
   import { type Track, type TrackKind } from '#lib/timeline.ts';
   import type { MediaAsset } from '#lib/types.ts';
   import { corpora, selectedVoice } from '#lib/voice.ts';
   import { jobEvents, subscribeTopic } from '#lib/ws.ts';
   import TopBar from '#lib/components/TopBar.svelte';
-  import VoiceSelect from '#lib/components/VoiceSelect.svelte';
   import EffectsPanel from '#lib/components/studio/EffectsPanel.svelte';
   import MediaPickerDialog from '#lib/components/studio/MediaPickerDialog.svelte';
   import PreviewPane from '#lib/components/studio/PreviewPane.svelte';
   import StartPrompt from '#lib/components/studio/StartPrompt.svelte';
+  import StudioDock from '#lib/components/studio/StudioDock.svelte';
   import Timeline from '#lib/components/timeline/Timeline.svelte';
   import ShareDialog from '#lib/components/ShareDialog.svelte';
   import ExportDialog from '#lib/components/ExportDialog.svelte';
@@ -49,6 +49,11 @@
   let selected = $state<string | null>(null);
   // The clip whose effects the panel edits: its track and clip ids.
   let selectedClip = $state<{ track: string; clip: string } | null>(null);
+  let selectedClips = $state<string[]>([]);
+  let copiedEffects = $state<Effect[] | null>(null);
+  let sideTab = $state<'inspector' | 'say' | 'ytpmv' | 'media'>('inspector');
+  let mediaInsertMode = $state<'playhead' | 'end'>('playhead');
+  let mediaUploading = $state(false);
   let sharing = $state(false);
   let pickingMedia = $state(false);
   let mediaAssets = $state<MediaAsset[]>([]);
@@ -64,7 +69,7 @@
   let trackNameDraft = $state('');
   let trackVolumeDraft = $state<string | number>('');
 
-  const autosave = persisted<boolean>('ytp-studio-autosave', false);
+  const autosave = persisted<boolean>('ytp-studio-autosave', true);
   let saving = $state(false);
   let editSeq = 0;
   let editTick = $state(0);
@@ -77,6 +82,35 @@
   let renaming = $state(false);
   let renameValue = $state('');
   let projectBusy = $state(false);
+
+  function refreshRecent() {
+    if (!$can('project.read')) {
+      recent = [];
+      return;
+    }
+    api.projects.list().then((l) => (recent = l)).catch(() => {});
+  }
+
+  // Always keep recent projects loaded when signed in so the subbar project
+  // switcher is available even while a project is open.
+  $effect(() => {
+    const readable = $can('project.read');
+    void projectId;
+    if (!readable) {
+      recent = [];
+      return;
+    }
+    let live = true;
+    api.projects
+      .list()
+      .then((l) => {
+        if (live) recent = l;
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  });
 
   // Load the project named in the address; list the recent ones when none is.
   $effect(() => {
@@ -96,6 +130,7 @@
     playing = false;
     selected = null;
     selectedClip = null;
+    selectedClips = [];
     sharing = false;
     pickingMedia = false;
     note = '';
@@ -106,10 +141,7 @@
     projectBusy = false;
     cancelMove();
     loading = false;
-    if (id === null) {
-      if ($can('project.read')) api.projects.list().then((l) => (recent = l)).catch(() => (recent = []));
-      return;
-    }
+    if (id === null) return;
     loading = true;
     let live = true;
     api.projects
@@ -230,37 +262,235 @@
   // shift to fit - so the panel says that instead of pretending to know the
   // length. Only `ytp` is offered: the server expands no other kind yet.
   const GENERATED_PLACEHOLDER = 2;
-  // Why the last "+ generated" or "+ media" click added nothing; shown by the toolbar.
+  // Why the last "+ media" or "+ note" click added nothing; shown by the toolbar.
   let addNote = $state('');
-  // What the next "+ generated" clip should say; cleared once it is added.
-  let generatedPrompt = $state('');
   let notePitchDraft = $state<string | number>(60);
   let noteDurationDraft = $state<string | number>(0.25);
 
-  function addGeneratedClip() {
-    const track = videoTrack;
-    if (!project || !canWrite || !track) return;
-    const start = Number.isFinite(playhead) ? Math.max(0, playhead) : 0;
-    const room = roomAt(track.clips, start);
-    const duration = room === null ? 0 : Math.min(GENERATED_PLACEHOLDER, room);
-    if (duration < MIN_CLIP) {
-      addNote = 'no room for a new clip here';
+  function nextTrackId(p: Project, kind: 'video' | 'audio'): string {
+    const base = kind === 'video' ? 'v' : 'a';
+    let n = p.tracks.filter((t) => t.kind === kind).length + 1;
+    while (p.tracks.some((t) => t.id === `${base}${n}`)) n += 1;
+    return `${base}${n}`;
+  }
+
+  function clipsOverlap(existing: ProjectClip[], start: number, end: number): boolean {
+    return existing.some((c) => start < c.start + c.duration - 1e-6 && end > c.start + 1e-6);
+  }
+
+  function insertPlannedProject(planned: Project, mode: 'playhead' | 'append', label: string) {
+    if (!project || !canWrite) return;
+    const offset = mode === 'playhead' ? (Number.isFinite(playhead) ? Math.max(0, round6(playhead)) : 0) : round6(projectDuration(project));
+    const incoming = planned.tracks.filter((t) => t.clips.length > 0);
+    if (incoming.length === 0) {
+      note = `no clips in ${label} plan`;
+      noteIsError = false;
       return;
     }
-    const id = nextClipId(project);
+
+    let addedClips = 0;
+    let firstInserted: { track: string; clip: string } | null = null;
+    let truncated = false;
+    const canReuseSingleSay = label === 'say' && planned.tracks.length === 1 && incoming[0].kind === 'video';
+
+    for (const srcTrack of incoming) {
+      let target: ProjectTrack | null = null;
+      if (canReuseSingleSay) {
+        const candidates = [
+          ...(videoTrack && !videoTrack.generated ? [videoTrack] : []),
+          ...project.tracks.filter((t) => t.kind === 'video' && !t.generated && t.id !== videoTrack?.id)
+        ];
+        for (const cand of candidates) {
+          const fits = srcTrack.clips.every((c) => {
+            const s = round6(Math.max(0, c.start + offset));
+            return !clipsOverlap(cand.clips, s, round6(s + c.duration));
+          });
+          if (fits) {
+            target = cand;
+            break;
+          }
+        }
+      }
+
+      if (!target) {
+        if (project.tracks.length >= MAX_TRACKS) {
+          truncated = true;
+          break;
+        }
+        const id = nextTrackId(project, srcTrack.kind);
+        target = {
+          id,
+          kind: srcTrack.kind,
+          name: srcTrack.name || `${srcTrack.kind === 'video' ? 'Video' : 'Audio'} ${id}`,
+          mute: srcTrack.mute,
+          solo: srcTrack.solo,
+          volume: srcTrack.volume,
+          ...(srcTrack.part !== undefined ? { part: srcTrack.part } : {}),
+          generated: srcTrack.generated,
+          clips: []
+        };
+        project.tracks.push(target);
+      }
+
+      for (const srcClip of srcTrack.clips) {
+        const id = nextClipId(project);
+        const copy = structuredClone(srcClip) as ProjectClip;
+        copy.id = id;
+        copy.start = round6(Math.max(0, copy.start + offset));
+        target.clips.push(copy);
+        addedClips += 1;
+        if (!firstInserted) firstInserted = { track: target.id, clip: id };
+      }
+    }
+
+    if (addedClips === 0) {
+      note = truncated ? `track limit reached (${MAX_TRACKS})` : `no clips in ${label} plan`;
+      noteIsError = truncated;
+      return;
+    }
+
+    if (!project.corpus && planned.corpus) project.corpus = planned.corpus;
+    if (firstInserted) {
+      selected = firstInserted.track;
+      selectedClip = firstInserted;
+    }
     addNote = '';
+    dirty = true;
+    record();
+    note = truncated
+      ? `added ${addedClips} clip${addedClips === 1 ? '' : 's'} from ${label} (track limit ${MAX_TRACKS} reached)`
+      : `added ${addedClips} clip${addedClips === 1 ? '' : 's'} from ${label}`;
+    noteIsError = false;
+  }
+
+  function addGeneratedFromDock(prompt: string, voice: string, mode: 'playhead' | 'append' = 'playhead') {
+    if (!project || !canWrite) return;
+    const text = prompt.trim();
+    if (!text) return;
+
+    let track =
+      videoTrack ??
+      project.tracks.find((t) => t.kind === 'video' && !t.generated) ??
+      project.tracks.find((t) => t.kind === 'video') ??
+      null;
+
+    if (!track) {
+      if (project.tracks.length >= MAX_TRACKS) {
+        note = `track limit reached (${MAX_TRACKS})`;
+        noteIsError = true;
+        return;
+      }
+      const id = nextTrackId(project, 'video');
+      track = { id, kind: 'video', name: `Video ${id.slice(1)}`, mute: false, solo: false, volume: 1, generated: false, clips: [] };
+      project.tracks.push(track);
+    }
+
+    let start: number;
+    let duration: number;
+    if (mode === 'append') {
+      const trackEnd = track.clips.reduce((m, c) => Math.max(m, c.start + c.duration), 0);
+      start = round6(Math.max(projectDuration(project), trackEnd));
+      duration = GENERATED_PLACEHOLDER;
+    } else {
+      const at = Number.isFinite(playhead) ? Math.max(0, playhead) : 0;
+      const room = roomAt(track.clips, at);
+      if (room !== null && room >= MIN_CLIP) {
+        start = round6(at);
+        duration = round6(Math.min(GENERATED_PLACEHOLDER, room));
+      } else {
+        start = round6(track.clips.reduce((m, c) => Math.max(m, c.start + c.duration), 0));
+        duration = GENERATED_PLACEHOLDER;
+      }
+    }
+
+    const id = nextClipId(project);
     track.clips.push({
       id,
       start,
       duration,
-      source: { type: 'generated', kind: 'ytp', prompt: generatedPrompt.trim(), options: {}, seed: '', corpus: undefined },
+      source: {
+        type: 'generated',
+        kind: 'ytp',
+        prompt: text,
+        options: {},
+        seed: '',
+        corpus: voice || undefined
+      },
       effects: []
     });
-    generatedPrompt = '';
     selected = track.id;
     selectedClip = { track: track.id, clip: id };
+    selectedClips = [`${track.id}:${id}`];
+    addNote = '';
     dirty = true;
     record();
+    note = 'added generated clip';
+    noteIsError = false;
+  }
+
+  function insertMediaFromDock(asset: MediaAsset, mode: 'playhead' | 'append') {
+    if (!project || !canWrite) return;
+    mediaAssets = [...mediaAssets.filter((a) => a.id !== asset.id), asset];
+
+    const assetDur =
+      asset.duration !== undefined && Number.isFinite(asset.duration) && asset.duration >= MIN_CLIP
+        ? round6(asset.duration)
+        : null;
+    if (assetDur === null) {
+      note = `"${asset.name}" has no playable duration`;
+      noteIsError = true;
+      return;
+    }
+
+    const start =
+      mode === 'playhead'
+        ? Number.isFinite(playhead)
+          ? Math.max(0, round6(playhead))
+          : 0
+        : round6(projectDuration(project));
+    const end = round6(start + assetDur);
+
+    let target: ProjectTrack | null =
+      videoTrack && !videoTrack.generated && !clipsOverlap(videoTrack.clips, start, end)
+        ? videoTrack
+        : null;
+
+    if (!target) {
+      if (project.tracks.length >= MAX_TRACKS) {
+        note = `track limit reached (${MAX_TRACKS})`;
+        noteIsError = true;
+        return;
+      }
+      const tid = nextTrackId(project, 'video');
+      target = {
+        id: tid,
+        kind: 'video',
+        name: `Video ${tid.slice(1)}`,
+        mute: false,
+        solo: false,
+        volume: 1,
+        generated: false,
+        clips: []
+      };
+      project.tracks.push(target);
+    }
+
+    const id = nextClipId(project);
+    target.clips.push({
+      id,
+      start,
+      duration: assetDur,
+      source: { type: 'media', asset: asset.id, in: 0, out: assetDur },
+      effects: [],
+      label: cleanLabel(asset.name)
+    });
+    selected = target.id;
+    selectedClip = { track: target.id, clip: id };
+    addNote = '';
+    dirty = true;
+    record();
+    note = `added "${asset.name}" to timeline`;
+    noteIsError = false;
   }
 
   function addMediaClip(asset: MediaAsset, placement: 'playhead' | 'end') {
@@ -289,12 +519,113 @@
     selectedTrack.clips.push(clip);
     selected = selectedTrack.id;
     selectedClip = { track: selectedTrack.id, clip: clip.id };
+    selectedClips = [`${selectedTrack.id}:${clip.id}`];
     addNote = '';
     dirty = true;
     record();
   }
 
+  async function onMediaTabUpload(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const files = input.files;
+    if (!files || files.length === 0 || mediaUploading || !canWrite || !$can('media.install')) {
+      input.value = '';
+      return;
+    }
+    mediaUploading = true;
+    note = `uploading ${files.length} file${files.length === 1 ? '' : 's'}…`;
+    noteIsError = false;
+    try {
+      let uploaded = 0;
+      for (const file of Array.from(files)) {
+        const asset = await api.media.upload(file);
+        mediaAssets = [asset, ...mediaAssets.filter((a) => a.id !== asset.id)];
+        uploaded += 1;
+      }
+      note = `uploaded ${uploaded} media file${uploaded === 1 ? '' : 's'}`;
+      noteIsError = false;
+    } catch (err) {
+      note = errorText(err);
+      noteIsError = true;
+    } finally {
+      input.value = '';
+      mediaUploading = false;
+    }
+  }
+
+  function addMediaFromTab(asset: MediaAsset) {
+    if (!project || !canWrite) return;
+    const target =
+      (selectedTrack && mediaCompatibility(asset, selectedTrack.kind) === null ? selectedTrack : null) ??
+      project.tracks.find((t) => mediaCompatibility(asset, t.kind) === null) ??
+      null;
+    if (!target) {
+      insertMediaFromDock(asset, mediaInsertMode === 'end' ? 'append' : 'playhead');
+      return;
+    }
+    const id = nextClipId(project);
+    const clip = mediaClipFor(asset, target.clips, playhead, id, mediaInsertMode);
+    if (!clip) {
+      note = 'no room for a new clip here';
+      noteIsError = true;
+      return;
+    }
+    target.clips.push(clip);
+    selected = target.id;
+    selectedClip = { track: target.id, clip: id };
+    selectedClips = [`${target.id}:${id}`];
+    dirty = true;
+    record();
+    note = `added "${asset.name}" to ${target.name || target.id}`;
+    noteIsError = false;
+  }
+
+  async function handleFileDrop(files: FileList, trackId: string, time: number) {
+    if (!project || !canWrite || !$can('media.install') || files.length === 0) return;
+    const track = project.tracks.find((t) => t.id === trackId);
+    if (!track) return;
+    let cursor = round6(Math.max(0, Number.isFinite(time) ? time : 0));
+    let added = 0;
+    note = `uploading ${files.length} file${files.length === 1 ? '' : 's'}…`;
+    noteIsError = false;
+    try {
+      for (const file of Array.from(files)) {
+        const asset = await api.media.upload(file);
+        mediaAssets = [asset, ...mediaAssets.filter((a) => a.id !== asset.id)];
+        const reason = mediaCompatibility(asset, track.kind);
+        if (reason !== null) {
+          note = `${asset.name}: ${reason}`;
+          noteIsError = true;
+          continue;
+        }
+        const id = nextClipId(project);
+        const clip =
+          mediaClipFor(asset, track.clips, cursor, id, 'playhead') ??
+          mediaClipFor(asset, track.clips, cursor, id, 'end');
+        if (!clip) continue;
+        track.clips.push(clip);
+        cursor = round6(clip.start + clip.duration);
+        selected = track.id;
+        selectedClip = { track: track.id, clip: clip.id };
+        selectedClips = [`${track.id}:${clip.id}`];
+        added += 1;
+      }
+      if (added > 0) {
+        dirty = true;
+        record();
+        note = `added ${added} clip${added === 1 ? '' : 's'} from drop`;
+        noteIsError = false;
+      }
+    } catch (e) {
+      note = errorText(e);
+      noteIsError = true;
+    }
+  }
+
   const tracks = $derived<Track[]>(project ? toTimelineTracks(project) : []);
+  const trackVolumes = $derived<Record<string, number>>(
+    project ? Object.fromEntries(project.tracks.map((t) => [t.id, t.volume])) : {}
+  );
   const duration = $derived(project ? Math.max(1, projectDuration(project) + (stored?.kind === 'song' ? 0.8 : 0)) : 0);
   const canWrite = $derived(!!stored && stored.access !== 'read' && $can('project.write'));
   const tooManyTracks = $derived(!!project && project.tracks.length >= MAX_TRACKS);
@@ -313,6 +644,18 @@
     const assetId = selection.source.asset;
     return mediaAssets.find((a) => a.id === assetId) ?? null;
   });
+
+  const isUpperVideoClip = $derived.by(() => {
+    if (!project || !selection || !selectedTrack) return false;
+    if (selectedTrack.kind !== 'video' || !hasPicture(selection)) return false;
+    const videoTracks = project.tracks.filter((t) => t.kind === 'video');
+    return videoTracks.findIndex((t) => t.id === selectedTrack.id) > 0;
+  });
+
+  const pipPlace = $derived<Place | null>(
+    isUpperVideoClip && selection ? (selection.place ?? { x: 0.48, y: 0.48, w: 0.5, h: 0.5 }) : null
+  );
+  const pipEditable = $derived(Boolean(canWrite && isUpperVideoClip));
 
   const splitCheck = $derived(canSplitClip(selection, playhead));
 
@@ -523,31 +866,163 @@
     else durationDraft = clip.duration.toFixed(3);
   }
 
-  // Remove the selected clip: the row loses it, and the selection forgets it.
-  function deleteClip() {
-    if (!project || !selection || !selectedClip || !canWrite) return;
-    const s = selectedClip;
-    const track = project.tracks.find((t) => t.id === s.track);
+  function selectClip(trackId: string, clipId: string, shiftKey = false) {
+    const key = `${trackId}:${clipId}`;
+    if (shiftKey) {
+      const base =
+        selectedClips.length > 0
+          ? [...selectedClips]
+          : selectedClip
+            ? [`${selectedClip.track}:${selectedClip.clip}`]
+            : [];
+      const idx = base.indexOf(key);
+      if (idx >= 0) base.splice(idx, 1);
+      else base.push(key);
+      selectedClips = base;
+      selected = trackId;
+      selectedClip = { track: trackId, clip: clipId };
+    } else {
+      selected = trackId;
+      selectedClip = { track: trackId, clip: clipId };
+      selectedClips = [key];
+    }
+    if (sideTab !== 'inspector') sideTab = 'inspector';
+  }
+
+  function selectAllOnTrack() {
+    if (!project || !selectedTrack) return;
+    selectedClips = selectedTrack.clips.map((c) => `${selectedTrack.id}:${c.id}`);
+    if (selectedTrack.clips.length > 0) {
+      selectedClip = { track: selectedTrack.id, clip: selectedTrack.clips[0].id };
+    }
+  }
+
+  function copyEffectsById(trackId: string, clipId: string) {
+    if (!project) return;
+    const clip = project.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (!clip) return;
+    copiedEffects = structuredClone($state.snapshot(clip.effects)) as Effect[];
+    note = `copied ${copiedEffects.length} effect${copiedEffects.length === 1 ? '' : 's'}`;
+    noteIsError = false;
+  }
+
+  function pasteEffectsById(trackId: string, clipId: string) {
+    if (!project || !canWrite || copiedEffects === null) return;
+    const clip = project.tracks.find((t) => t.id === trackId)?.clips.find((c) => c.id === clipId);
+    if (!clip) return;
+    clip.effects = structuredClone($state.snapshot(copiedEffects)) as Effect[];
+    dirty = true;
+    record();
+    note = 'pasted effects';
+    noteIsError = false;
+  }
+
+  function copyEffectsFromSelection() {
+    if (!selectedClip) return;
+    copyEffectsById(selectedClip.track, selectedClip.clip);
+  }
+
+  function pasteEffectsToSelection() {
+    if (!selectedClip) return;
+    pasteEffectsById(selectedClip.track, selectedClip.clip);
+  }
+
+  function deleteClipById(trackId: string, clipId: string) {
+    if (!project || !canWrite) return;
+    const track = project.tracks.find((t) => t.id === trackId);
     if (!track) return;
-    const i = track.clips.findIndex((c) => c.id === s.clip);
+    const i = track.clips.findIndex((c) => c.id === clipId);
     if (i < 0) return;
     track.clips.splice(i, 1);
-    selectedClip = null;
+    if (selectedClip?.track === trackId && selectedClip?.clip === clipId) selectedClip = null;
+    selectedClips = selectedClips.filter((k) => k !== `${trackId}:${clipId}`);
     dirty = true;
     record();
   }
 
-  // Copy the selected clip to the end of its own track. The new clip starts
-  // after the last one, so it can never overlap (the renderer refuses same-track
-  // overlaps), and it takes the first free `c<n>` id so it is distinct. The copy
-  // keeps everything the original carried - duration, source, effects, place,
-  // caption and label - and the duplicate becomes the selection.
-  function duplicateClip() {
-    if (!project || !selection || !selectedClip || !canWrite) return;
-    const s = selectedClip;
-    const track = project.tracks.find((t) => t.id === s.track);
+  // Remove the selected clip: the row loses it, and the selection forgets it.
+  function deleteClip() {
+    if (!selectedClip) return;
+    deleteClipById(selectedClip.track, selectedClip.clip);
+  }
+
+  // Remove a clip and shift all subsequent clips on that track left by its duration.
+  function rippleDeleteClip(trackId: string, clipId: string) {
+    if (!project || !canWrite) return;
+    const track = project.tracks.find((t) => t.id === trackId);
     if (!track) return;
-    const clip = track.clips.find((c) => c.id === s.clip);
+    const i = track.clips.findIndex((c) => c.id === clipId);
+    if (i < 0) return;
+    const [removed] = track.clips.splice(i, 1);
+    for (const c of track.clips) {
+      if (c.start >= removed.start) {
+        c.start = round6(Math.max(0, c.start - removed.duration));
+      }
+    }
+    if (selectedClip?.track === trackId && selectedClip?.clip === clipId) selectedClip = null;
+    selectedClips = selectedClips.filter((k) => k !== `${trackId}:${clipId}`);
+    dirty = true;
+    record();
+  }
+
+  function deleteSelectedClips(ripple = false) {
+    if (!project || !canWrite) return;
+    const keys =
+      selectedClips.length > 0
+        ? [...selectedClips]
+        : selectedClip
+          ? [`${selectedClip.track}:${selectedClip.clip}`]
+          : [];
+    if (keys.length === 0) return;
+    const byTrack = new Map<string, Set<string>>();
+    for (const k of keys) {
+      const idx = k.indexOf(':');
+      if (idx < 0) continue;
+      const tid = k.slice(0, idx);
+      const cid = k.slice(idx + 1);
+      if (!byTrack.has(tid)) byTrack.set(tid, new Set());
+      byTrack.get(tid)!.add(cid);
+    }
+    let changed = false;
+    for (const [tid, cids] of byTrack) {
+      const track = project.tracks.find((t) => t.id === tid);
+      if (!track) continue;
+      if (ripple) {
+        const targets = track.clips
+          .filter((c) => cids.has(c.id))
+          .sort((a, b) => b.start - a.start);
+        for (const removed of targets) {
+          const idx = track.clips.findIndex((c) => c.id === removed.id);
+          if (idx < 0) continue;
+          track.clips.splice(idx, 1);
+          for (const c of track.clips) {
+            if (c.start >= removed.start) {
+              c.start = round6(Math.max(0, c.start - removed.duration));
+            }
+          }
+          changed = true;
+        }
+      } else {
+        const before = track.clips.length;
+        track.clips = track.clips.filter((c) => !cids.has(c.id));
+        if (track.clips.length !== before) changed = true;
+      }
+    }
+    if (!changed) return;
+    selectedClip = null;
+    selectedClips = [];
+    dirty = true;
+    record();
+  }
+
+  // Copy a clip to the end of its own track. The new clip starts after the last
+  // one, so it can never overlap (the renderer refuses same-track overlaps),
+  // and it takes the first free `c<n>` id so it is distinct.
+  function duplicateClipById(trackId: string, clipId: string) {
+    if (!project || !canWrite) return;
+    const track = project.tracks.find((t) => t.id === trackId);
+    if (!track) return;
+    const clip = track.clips.find((c) => c.id === clipId);
     if (!clip) return;
     const id = nextClipId(project);
     const start = track.clips.reduce((m, c) => Math.max(m, c.start + c.duration), 0);
@@ -557,29 +1032,88 @@
     track.clips.push(copy);
     selected = track.id;
     selectedClip = { track: track.id, clip: id };
+    selectedClips = [`${track.id}:${id}`];
     dirty = true;
     record();
   }
 
-  function splitClip() {
-    if (!project || !selection || !selectedClip || !canWrite) return;
-    const s = selectedClip;
-    const track = project.tracks.find((t) => t.id === s.track);
+  function duplicateClip() {
+    if (!selectedClip) return;
+    duplicateClipById(selectedClip.track, selectedClip.clip);
+  }
+
+  function splitClipById(trackId: string, clipId: string) {
+    if (!project || !canWrite) return;
+    const track = project.tracks.find((t) => t.id === trackId);
     if (!track) return;
-    const i = track.clips.findIndex((c) => c.id === s.clip);
+    const i = track.clips.findIndex((c) => c.id === clipId);
     if (i < 0) return;
     const snap = $state.snapshot(track.clips[i]) as ProjectClip;
+    const check = canSplitClip(snap, playhead);
     const res = splitClipAt(snap, playhead, nextClipId(project));
     if (!res) {
-      note = splitCheck.ok ? 'cannot split clip here' : splitCheck.reason;
+      note = check.ok ? 'cannot split clip here' : check.reason;
       noteIsError = true;
       return;
     }
     track.clips.splice(i, 1, res.left, res.right);
     selected = track.id;
     selectedClip = { track: track.id, clip: res.right.id };
+    selectedClips = [`${track.id}:${res.right.id}`];
     dirty = true;
     record();
+  }
+
+  function splitClip() {
+    if (!selectedClip) return;
+    splitClipById(selectedClip.track, selectedClip.clip);
+  }
+
+  function retrackClip(fromTrackId: string, clipId: string, toTrackId: string, start: number) {
+    if (!project || !canWrite || fromTrackId === toTrackId) return;
+    const from = project.tracks.find((t) => t.id === fromTrackId);
+    const to = project.tracks.find((t) => t.id === toTrackId);
+    if (!from || !to || from.kind !== to.kind) return;
+    const i = from.clips.findIndex((c) => c.id === clipId);
+    if (i < 0) return;
+    const [clip] = from.clips.splice(i, 1);
+    clip.start = round6(Math.max(0, Number.isFinite(start) ? start : clip.start));
+    to.clips.push(clip);
+    selected = to.id;
+    selectedClip = { track: to.id, clip: clip.id };
+    selectedClips = [`${to.id}:${clip.id}`];
+    dirty = true;
+    cancelMove();
+    record();
+  }
+
+  function handleClipAction(
+    action: 'split' | 'duplicate' | 'copy-fx' | 'paste-fx' | 'ripple-delete' | 'delete',
+    trackId: string,
+    clipId: string
+  ) {
+    if (action === 'copy-fx') {
+      copyEffectsById(trackId, clipId);
+      return;
+    }
+    if (!canWrite) return;
+    switch (action) {
+      case 'split':
+        splitClipById(trackId, clipId);
+        break;
+      case 'duplicate':
+        duplicateClipById(trackId, clipId);
+        break;
+      case 'paste-fx':
+        pasteEffectsById(trackId, clipId);
+        break;
+      case 'ripple-delete':
+        rippleDeleteClip(trackId, clipId);
+        break;
+      case 'delete':
+        deleteClipById(trackId, clipId);
+        break;
+    }
   }
 
   // A clip dragged or trimmed on the timeline. The move lands in the project
@@ -590,6 +1124,9 @@
   let moveTimer: ReturnType<typeof setTimeout> | undefined;
   let movePending = false; // this drag has changed the project
   let moveRecorded = false; // ... and the drag's one snapshot exists
+
+  let volTimer: ReturnType<typeof setTimeout> | undefined;
+  let volPending = false;
 
   function moveClip(trackId: string, clipId: string, start: number, length: number) {
     if (!project) return;
@@ -643,6 +1180,9 @@
     moveTimer = undefined;
     movePending = false;
     moveRecorded = false;
+    if (volTimer !== undefined) clearTimeout(volTimer);
+    volTimer = undefined;
+    volPending = false;
   }
 
   function flag(id: string, f: 'mute' | 'solo') {
@@ -653,6 +1193,26 @@
       dirty = true;
       record();
     }
+  }
+
+  function setTrackVolumeLive(trackId: string, vol: number) {
+    if (!project || !canWrite || !Number.isFinite(vol)) return;
+    const t = project.tracks.find((x) => x.id === trackId);
+    if (!t) return;
+    const v = clamp(Math.round(vol * 100) / 100, 0, 4);
+    if (v === t.volume) return;
+    t.volume = v;
+    if (selected === trackId) trackVolumeDraft = v;
+    dirty = true;
+    touch();
+    volPending = true;
+    if (volTimer !== undefined) clearTimeout(volTimer);
+    volTimer = setTimeout(() => {
+      volTimer = undefined;
+      if (!volPending) return;
+      volPending = false;
+      record();
+    }, 300);
   }
 
   // The selected track's own edits, one undo snapshot each: a name, a volume,
@@ -717,8 +1277,10 @@
     if (!sure) return;
     const i = project.tracks.findIndex((t) => t.id === selectedTrack.id);
     if (i < 0) return;
+    const removedId = selectedTrack.id;
     project.tracks.splice(i, 1);
-    if (selectedClip && selectedClip.track === selectedTrack.id) selectedClip = null;
+    if (selectedClip && selectedClip.track === removedId) selectedClip = null;
+    selectedClips = selectedClips.filter((k) => !k.startsWith(`${removedId}:`));
     selected = null;
     dirty = true;
     record();
@@ -765,15 +1327,15 @@
     touch();
   }
 
-  // Undo/redo/save keys while a project is open; the listener goes away with
-  // the page (or when another project is opened). Ctrl+S works even inside
-  // input fields; typing fields keep their own Ctrl+Z.
+  // Global Studio NLE keyboard shortcuts while a project is open.
+  // Ctrl+S works even inside input fields; all other shortcuts ignore inputs.
   $effect(() => {
     if (!project) return;
     function onKey(e: KeyboardEvent) {
       if (!project || !history || e.isComposing) return;
       const key = e.key.toLowerCase();
-      if ((e.ctrlKey || e.metaKey) && key === 's') {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && key === 's') {
         e.preventDefault();
         if (canWrite && dirty && !saving) void saveProject();
         return;
@@ -781,7 +1343,38 @@
       const t = e.target as HTMLElement | null;
       const tag = t?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t?.isContentEditable) return;
-      if (!(e.ctrlKey || e.metaKey)) return;
+
+      if (!mod && !e.altKey) {
+        if (e.code === 'Space' || e.key === ' ') {
+          e.preventDefault();
+          playing = !playing;
+          return;
+        }
+        if (key === 's') {
+          if (canWrite && selection) {
+            e.preventDefault();
+            splitClip();
+          }
+          return;
+        }
+        if (key === 'delete' || key === 'backspace') {
+          if (canWrite && (selectedClip || selectedClips.length > 0)) {
+            e.preventDefault();
+            deleteSelectedClips(e.shiftKey);
+          }
+          return;
+        }
+        if (key === 'arrowleft' || key === 'arrowright') {
+          e.preventDefault();
+          const step = e.shiftKey ? 1 / (project.fps > 0 ? project.fps : 30) : 0.1;
+          const delta = key === 'arrowleft' ? -step : step;
+          playhead = clamp(round6(playhead + delta), 0, duration);
+          return;
+        }
+        return;
+      }
+
+      if (!mod) return;
       if (key === 'arrowup' || key === 'arrowdown') {
         const to = key === 'arrowup' ? upTrack : downTrack;
         if (!to) return;
@@ -793,6 +1386,28 @@
       } else if ((key === 'z' && e.shiftKey) || key === 'y') {
         e.preventDefault();
         redo();
+      } else if (key === 'd') {
+        if (canWrite && selection) {
+          e.preventDefault();
+          duplicateClip();
+        }
+      } else if (key === 'a') {
+        if (selectedTrack) {
+          e.preventDefault();
+          selectAllOnTrack();
+        }
+      } else if (key === 'c') {
+        const hasTextSel = Boolean(window.getSelection()?.toString());
+        if (selection && !hasTextSel) {
+          e.preventDefault();
+          copyEffectsFromSelection();
+        }
+      } else if (key === 'v') {
+        const hasTextSel = Boolean(window.getSelection()?.toString());
+        if (canWrite && selection && copiedEffects !== null && !hasTextSel) {
+          e.preventDefault();
+          pasteEffectsToSelection();
+        }
       }
     }
     window.addEventListener('keydown', onKey);
@@ -824,22 +1439,48 @@
     const seq = editTick;
     if (editSeq === autosaveFailedSeq) return;
     const t = setTimeout(() => {
-      if (!movePending && dirty && !saving && editSeq === seq) {
+      if (!movePending && !volPending && dirty && !saving && editSeq === seq) {
         void saveProject({ quiet: true });
       }
     }, 2500);
     return () => clearTimeout(t);
   });
 
-  // What the preview windows are made of: changes when the project, its
-  // revision, the mixer, or unsaved owner edits change.
-  const version = $derived(
-    project && stored
-      ? dirty && stored.access === 'owner'
-        ? `${stored.id}:${stored.revision}:${editTick}`
-        : `${stored.id}:${stored.revision}:${JSON.stringify(mixOf(project).map((t) => [t.mute, t.solo, t.volume]))}`
-      : ''
-  );
+  // Exclude non-visual fields (`project.name`, `track.name`, `clip.label`) so
+  // renaming never wipes the 8s preview cache.
+  function renderFingerprint(p: Project): string {
+    return JSON.stringify({
+      corpus: p.corpus,
+      fps: p.fps,
+      width: p.width,
+      height: p.height,
+      captions: p.captions,
+      generator: p.generator,
+      tracks: p.tracks.map((t) => ({
+        id: t.id,
+        kind: t.kind,
+        mute: t.mute,
+        solo: t.solo,
+        volume: t.volume,
+        part: t.part,
+        generated: t.generated,
+        clips: t.clips.map((c) => ({
+          id: c.id,
+          start: c.start,
+          duration: c.duration,
+          source: c.source,
+          effects: c.effects,
+          place: c.place,
+          caption: c.caption,
+          note: c.note
+        }))
+      }))
+    });
+  }
+
+  // What the preview windows are made of: changes only when render-visible
+  // fields or mixer state change.
+  const version = $derived(project && stored ? `${stored.id}:${renderFingerprint(project)}` : '');
 
   const loader = $derived.by(() => {
     const p = project;
@@ -919,6 +1560,7 @@
       project = r.project;
       renaming = false;
       note = 'renamed';
+      refreshRecent();
     } catch (err) {
       note = errorText(err);
       noteIsError = true;
@@ -938,6 +1580,7 @@
     try {
       await api.projects.remove(stored.id);
       dirty = false;
+      refreshRecent();
       await goto('/');
     } catch (err) {
       note = errorText(err);
@@ -1015,12 +1658,34 @@
 
 <svelte:head><title>{project ? `${project.name} · studio` : 'studio'} · YTP Machine</title></svelte:head>
 
-<TopBar>
-  <VoiceSelect title="The default voice for new tracks" />
-</TopBar>
+<TopBar />
 
-<div class="subbar">
+<div class="subbar studio-subbar">
   <span class="title">studio</span>
+  {#if $can('project.read') && (recent.length > 0 || stored)}
+    <select
+      class="project-switcher"
+      aria-label="Switch project"
+      value={projectId ? String(projectId) : ''}
+      onchange={(e) => {
+        const next = Number(e.currentTarget.value);
+        if (Number.isInteger(next) && next > 0 && next !== projectId) void goto(`/?project=${next}`);
+      }}
+    >
+      {#if !projectId}
+        <option value="">open project…</option>
+      {/if}
+      {#if stored && !recent.some((p) => p.id === stored!.id)}
+        <option value={String(stored.id)}>{project?.name ?? stored.name}</option>
+      {/if}
+      {#each recent as p (p.id)}
+        <option value={String(p.id)}>{p.name}</option>
+      {/each}
+    </select>
+  {/if}
+  {#if project && $can('project.write')}
+    <button type="button" title="Create a new project" onclick={() => void goto('/')}>+ New</button>
+  {/if}
   {#if project}
     {#if renaming && canWrite}
       <form class="rename" onsubmit={saveRename}>
@@ -1064,139 +1729,346 @@
   {/if}
 
   {#if project}
-    <PreviewPane bind:playhead bind:playing {duration} load={loader} {version} />
-
-    <div class="tl">
-      <div class="tl-tools">
-        <span class="section-label">timeline</span>
-        {#if canWrite}
-          <span class="add">
-            add track
-            <button type="button" disabled={tooManyTracks} onclick={() => addTrack('video')}>+ video</button>
-            <button type="button" disabled={tooManyTracks} onclick={() => addTrack('voice')}>+ voice</button>
-            <button type="button" disabled={tooManyTracks} onclick={() => addTrack('audio')}>+ music</button>
-          </span>
-        {:else}
-          <span class="meta">read-only</span>
-        {/if}
-        <span class="add">
-          add clip
-          <input type="text" class="gen-prompt" bind:value={generatedPrompt} maxlength="4000"
-                 placeholder="what should it say?" aria-label="Generated clip prompt"
-                 disabled={!canWrite || !videoTrack} />
-          <button type="button" disabled={!canWrite || !videoTrack}
-                  title={!canWrite ? 'Read-only access' : videoTrack ? 'A generated clip: the placeholder is clamped to the gap before the next clip; the real length is decided when it renders' : 'Select a video track first'}
-                  onclick={addGeneratedClip}>+ generated</button>
-          <button type="button" disabled={!canWrite || !selectedTrack || !$can('media.install')}
-                  title={!$can('media.install') ? 'Requires media.install permission' : !canWrite ? 'Read-only access' : selectedTrack ? 'Add an uploaded video or audio clip to the selected track' : 'Select a track first'}
-                  onclick={() => (pickingMedia = true)}>+ media</button>
-          {#if selectedTrack?.generated}
-            <span class="note-add">
-              <label class="timing">pitch
-                <input type="number" min="0" max="127" step="1" bind:value={notePitchDraft}
-                       disabled={!canWrite} aria-label="New note MIDI pitch" />
-              </label>
-              <span class="note-badge">{midiNoteName(Number(notePitchDraft))}</span>
-              <label class="timing">len
-                <input type="number" min="0.05" step="0.05" bind:value={noteDurationDraft}
-                       disabled={!canWrite} aria-label="New note duration, seconds" />
-              </label>
-              <button type="button" disabled={!canWrite}
-                      title={canWrite ? 'Add a note clip at the playhead on this YTPMV track' : 'Read-only access'}
-                      onclick={addNoteClip}>+ note</button>
-            </span>
-          {/if}
-          {#if addNote}<span class="note" role="status">{addNote}</span>{/if}
-        </span>
-        <button type="button" class:on={project.captions} aria-pressed={project.captions}
-                disabled={!canWrite} title="Burn clip captions into renders and previews"
-                onclick={toggleCaptions}>captions: {project.captions ? 'on' : 'off'}</button>
-      </div>
-      <Timeline {tracks} {duration} {selected} selectedClip={selectedClip?.clip ?? null} bind:playhead
-                onselect={(id) => { selected = id; if (selectedClip && selectedClip.track !== id) selectedClip = null; }}
-                onselectclip={(track, clip) => { selected = track; selectedClip = { track, clip }; }}
-                onclipmove={canWrite ? moveClip : undefined}
-                onclipmoveend={canWrite ? endClipMove : undefined}
-                onflag={flag} empty="Add a track to begin." />
-    </div>
-
-    {#if project && selectedTrack}
-      <div class="tl-tools">
-        <span class="section-label">selected track</span>
-        {#if canWrite}
+    {#snippet trackControls()}
+      {#if canWrite}
+        <div class="track-row">
           <label class="timing">name
-            <input type="text" maxlength="120" bind:value={trackNameDraft} aria-label="Track name" />
+            <input type="text" class="track-name-input" maxlength="120" bind:value={trackNameDraft} aria-label="Track name"
+                   onblur={renameTrack}
+                   onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); renameTrack(); } }} />
             <button type="button" title="Rename this track" onclick={renameTrack}>set</button>
           </label>
           <label class="timing">volume
-            <input type="number" min="0" max="4" step="0.05" bind:value={trackVolumeDraft} aria-label="Track volume" />
+            <input type="number" class="track-vol-input" min="0" max="4" step="0.05" bind:value={trackVolumeDraft} aria-label="Track volume"
+                   onblur={setTrackVolume}
+                   onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); setTrackVolume(); } }} />
             <button type="button" title="Set this track's volume" onclick={setTrackVolume}>set</button>
           </label>
-          <span class="add">
-            move
+          <span class="btn-pair" role="group" aria-label="Reorder track">
             <button type="button" title="Move track up" onclick={() => moveTrack(-1)}>↑</button>
             <button type="button" title="Move track down" onclick={() => moveTrack(1)}>↓</button>
           </span>
+          <span class="grow"></span>
           <button type="button" class="danger" title="Delete this track and its clips"
                   onclick={deleteTrack}>delete track</button>
-        {:else}
-          <span class="meta">read-only</span>
-        {/if}
-      </div>
-    {/if}
+        </div>
+      {:else}
+        <p class="meta">read-only</p>
+      {/if}
+    {/snippet}
 
-    {#if selection}
-      <div class="tl-tools">
-        <span class="section-label">selected clip</span>
-        <span class="add">
-          move to track
-          <button type="button" disabled={!canWrite || !upTrack} title="Move to the track above (Ctrl+↑)"
-                  onclick={() => { const t = upTrack; if (t) moveSelectedTo(t.id); }}>↑ {upTrack?.name ?? '—'}</button>
-          <button type="button" disabled={!canWrite || !downTrack} title="Move to the track below (Ctrl+↓)"
-                  onclick={() => { const t = downTrack; if (t) moveSelectedTo(t.id); }}>↓ {downTrack?.name ?? '—'}</button>
-        </span>
-        <label class="timing">start
-          <input type="number" min="0" step="0.01" bind:value={startDraft} disabled={!canWrite}
-                 onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); applyTiming('start', String(startDraft)); } }}
-                 aria-label="Clip start, seconds" />
-          <button type="button" disabled={!canWrite} title="Set the clip start" onclick={() => applyTiming('start', String(startDraft))}>set</button>
-        </label>
-        <label class="timing">length
-          <input type="number" min="0" step="0.01" bind:value={durationDraft} disabled={!canWrite}
-                 onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); applyTiming('duration', String(durationDraft)); } }}
-                 aria-label="Clip length, seconds" />
-          <button type="button" disabled={!canWrite} title="Set the clip length" onclick={() => applyTiming('duration', String(durationDraft))}>set</button>
-        </label>
-        <span class="add">
-          <button type="button" class="danger" disabled={!canWrite} title="Remove this clip from its track"
-                  onclick={deleteClip}>delete clip</button>
-          <button type="button" disabled={!canWrite} title="Copy this clip to the end of its track"
-                  onclick={duplicateClip}>duplicate</button>
-          <button type="button" disabled={!canWrite || !splitCheck.ok}
-                  title={splitCheck.ok ? 'Split this clip at the playhead' : splitCheck.reason}
-                  onclick={splitClip}>split</button>
-        </span>
-        <span class="meta">a clip may overlap one on its new track; that renders as picture-in-picture</span>
+    <div class="nle">
+      <div class="nle-preview">
+        <PreviewPane
+          bind:playhead
+          bind:playing
+          {duration}
+          load={loader}
+          {version}
+          width={project.width}
+          height={project.height}
+          fps={project.fps}
+          {pipPlace}
+          {pipEditable}
+          onpipchange={setPlace}
+        />
       </div>
-      <EffectsPanel
-        clip={selection}
-        editable={canWrite}
-        trackGenerated={selectedTrack?.generated ?? false}
-        corpora={$corpora.map((c) => c.name)}
-        projectCorpus={project.corpus}
-        captionsOn={project.captions}
-        mediaAsset={selectedMediaAsset}
-        onchange={setEffects}
-        onplace={setPlace}
-        ongenerated={setGenerated}
-        onlabel={setLabel}
-        oncaption={setCaption}
-        onsourcespan={setSourceSpan}
-        onnote={setClipNote}
-      />
-    {:else}
-      <p class="meta">Select a clip in the timeline to edit its effects.</p>
-    {/if}
+
+      <aside class="card nle-side" aria-label="Studio panel">
+        <div class="side-tabs" role="tablist" aria-label="Right panel tabs">
+          <button
+            type="button"
+            role="tab"
+            class:active={sideTab === 'inspector'}
+            aria-selected={sideTab === 'inspector'}
+            onclick={() => (sideTab = 'inspector')}
+          >Inspector</button>
+          <button
+            type="button"
+            role="tab"
+            class:active={sideTab === 'say'}
+            aria-selected={sideTab === 'say'}
+            onclick={() => (sideTab = 'say')}
+          >Say</button>
+          <button
+            type="button"
+            role="tab"
+            class:active={sideTab === 'ytpmv'}
+            aria-selected={sideTab === 'ytpmv'}
+            onclick={() => (sideTab = 'ytpmv')}
+          >YTPMV</button>
+          <button
+            type="button"
+            role="tab"
+            class:active={sideTab === 'media'}
+            aria-selected={sideTab === 'media'}
+            onclick={() => (sideTab = 'media')}
+          >Media</button>
+        </div>
+
+        <div class="side-body">
+          {#if sideTab === 'inspector'}
+            <div class="inspector">
+              {#if selection}
+                <div class="inspector-head">
+                  <div class="inspector-title">
+                    <span class="section-label">clip</span>
+                    <b class="inspector-name">{clipLabel(selection)}</b>
+                    {#if selectedTrack}
+                      <span class="track-pill">{selectedTrack.name || selectedTrack.id}</span>
+                    {/if}
+                  </div>
+                  <div class="inspector-actions">
+                    <button type="button" disabled={!canWrite || !splitCheck.ok}
+                            title={splitCheck.ok ? 'Split this clip at the playhead (S)' : splitCheck.reason}
+                            onclick={splitClip}>Split</button>
+                    <button type="button" disabled={!canWrite} title="Duplicate clip (Ctrl+D)"
+                            onclick={duplicateClip}>Duplicate</button>
+                    <button type="button" class="danger" disabled={!canWrite} title="Ripple delete clip and close gap (Shift+Del)"
+                            onclick={() => { if (selectedClip) rippleDeleteClip(selectedClip.track, selectedClip.clip); }}>Ripple del</button>
+                    <button type="button" class="danger" disabled={!canWrite} title="Delete clip (Del)"
+                            onclick={deleteClip}>Delete</button>
+                  </div>
+                </div>
+
+                <div class="inspector-timing">
+                  <label class="timing">start
+                    <input type="number" min="0" step="0.01" bind:value={startDraft} disabled={!canWrite}
+                           onblur={() => applyTiming('start', String(startDraft))}
+                           onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); applyTiming('start', String(startDraft)); } }}
+                           aria-label="Clip start, seconds" />
+                  </label>
+                  <label class="timing">length
+                    <input type="number" min="0" step="0.01" bind:value={durationDraft} disabled={!canWrite}
+                           onblur={() => applyTiming('duration', String(durationDraft))}
+                           onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); applyTiming('duration', String(durationDraft)); } }}
+                           aria-label="Clip length, seconds" />
+                  </label>
+                  {#if upTrack || downTrack}
+                    <span class="btn-pair" role="group" aria-label="Move clip between tracks">
+                      <button type="button" disabled={!canWrite || !upTrack}
+                              title={upTrack ? `Move to ${upTrack.name} (Ctrl+↑)` : 'No compatible track above'}
+                              onclick={() => { const t = upTrack; if (t) moveSelectedTo(t.id); }}>↑</button>
+                      <button type="button" disabled={!canWrite || !downTrack}
+                              title={downTrack ? `Move to ${downTrack.name} (Ctrl+↓)` : 'No compatible track below'}
+                              onclick={() => { const t = downTrack; if (t) moveSelectedTo(t.id); }}>↓</button>
+                    </span>
+                  {/if}
+                </div>
+
+                <div class="inspector-effects">
+                  <EffectsPanel
+                    clip={selection}
+                    editable={canWrite}
+                    trackGenerated={selectedTrack?.generated ?? false}
+                    corpora={$corpora.map((c) => c.name)}
+                    projectCorpus={project.corpus}
+                    captionsOn={project.captions}
+                    mediaAsset={selectedMediaAsset}
+                    canPasteEffects={copiedEffects !== null}
+                    onchange={setEffects}
+                    onplace={setPlace}
+                    ongenerated={setGenerated}
+                    onlabel={setLabel}
+                    oncaption={setCaption}
+                    onsourcespan={setSourceSpan}
+                    onnote={setClipNote}
+                    oncopyeffects={(fx) => {
+                      copiedEffects = structuredClone($state.snapshot(fx)) as Effect[];
+                      note = `copied ${copiedEffects.length} effect${copiedEffects.length === 1 ? '' : 's'}`;
+                      noteIsError = false;
+                    }}
+                    onpasteeffects={pasteEffectsToSelection}
+                  />
+                </div>
+
+                {#if selectedTrack}
+                  <details class="track-settings">
+                    <summary>
+                      <span>Track settings</span>
+                      <span class="meta">{selectedTrack.name || selectedTrack.id} · {selectedTrack.kind}</span>
+                    </summary>
+                    {@render trackControls()}
+                  </details>
+                {/if}
+              {:else if selectedTrack}
+                <div class="inspector-head">
+                  <div class="inspector-title">
+                    <span class="section-label">track</span>
+                    <b class="inspector-name">{selectedTrack.name || selectedTrack.id}</b>
+                    <span class="track-pill">{selectedTrack.kind}</span>
+                  </div>
+                </div>
+                {@render trackControls()}
+              {:else}
+                <p class="inspector-empty">Click any clip on the timeline to edit effects &amp; timing, or switch to Say / YTPMV / Media tabs to add clips.</p>
+              {/if}
+            </div>
+          {:else if sideTab === 'say'}
+            <div class="side-dock-wrap">
+              <StudioDock
+                mode="say"
+                {project}
+                {canWrite}
+                {playhead}
+                onInsertPlan={insertPlannedProject}
+                onAddGenerated={addGeneratedFromDock}
+                onInsertMedia={insertMediaFromDock}
+              />
+            </div>
+          {:else if sideTab === 'ytpmv'}
+            <div class="side-dock-wrap">
+              <StudioDock
+                mode="ytpmv"
+                {project}
+                {canWrite}
+                {playhead}
+                onInsertPlan={insertPlannedProject}
+                onAddGenerated={addGeneratedFromDock}
+                onInsertMedia={insertMediaFromDock}
+              />
+            </div>
+          {:else}
+            <div class="media-tab">
+              <div class="media-tab-bar">
+                <div class="seg" role="group" aria-label="Media insert position">
+                  <button
+                    type="button"
+                    class:on={mediaInsertMode === 'playhead'}
+                    aria-pressed={mediaInsertMode === 'playhead'}
+                    onclick={() => (mediaInsertMode = 'playhead')}
+                  >at playhead</button>
+                  <button
+                    type="button"
+                    class:on={mediaInsertMode === 'end'}
+                    aria-pressed={mediaInsertMode === 'end'}
+                    onclick={() => (mediaInsertMode = 'end')}
+                  >at end</button>
+                </div>
+                {#if canWrite && $can('media.install')}
+                  <label class="upload-pill" class:disabled={mediaUploading}>
+                    <input
+                      type="file"
+                      accept="video/*,audio/*"
+                      multiple
+                      disabled={mediaUploading}
+                      onchange={onMediaTabUpload}
+                    />
+                    <span>{mediaUploading ? 'uploading…' : '+ upload'}</span>
+                  </label>
+                {/if}
+              </div>
+
+              {#if !$can('media.install')}
+                <p class="inspector-empty">Requires <code>media.install</code> permission to browse or upload media.</p>
+              {:else if mediaAssets.length === 0}
+                <p class="inspector-empty">No media uploaded yet. Upload a video or audio file above, or drag files directly onto any timeline track.</p>
+              {:else}
+                <ul class="media-list">
+                  {#each mediaAssets as asset (asset.id)}
+                    <li class="media-item">
+                      {#if asset.kind !== 'audio'}
+                        <img class="media-thumb" src={api.media.thumbUrl(asset.id)} alt="" loading="lazy" />
+                      {:else}
+                        <span class="media-thumb media-audio-badge" aria-hidden="true">♪</span>
+                      {/if}
+                      <div class="media-info">
+                        <span class="media-name" title={asset.name}>{asset.name}</span>
+                        <span class="meta">
+                          {asset.duration !== undefined ? `${asset.duration.toFixed(1)}s` : '?'}
+                          {#if asset.width && asset.height} · {asset.width}×{asset.height}{/if}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        class="media-add-btn"
+                        disabled={!canWrite}
+                        title={`Insert "${asset.name}" ${mediaInsertMode === 'playhead' ? 'at playhead' : 'at end'}`}
+                        onclick={() => addMediaFromTab(asset)}
+                      >+ add</button>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      </aside>
+
+      <div class="nle-bottom">
+        <div class="tl">
+          <div class="tl-tools">
+            <span class="section-label">timeline</span>
+            <span class="tl-sep" aria-hidden="true"></span>
+            {#if canWrite}
+              <span class="add">
+                <button type="button" disabled={tooManyTracks} title="Add video track" onclick={() => addTrack('video')}>+ video</button>
+                <button type="button" disabled={tooManyTracks} title="Add voice track" onclick={() => addTrack('voice')}>+ voice</button>
+                <button type="button" disabled={tooManyTracks} title="Add music track" onclick={() => addTrack('audio')}>+ music</button>
+              </span>
+            {:else}
+              <span class="meta">read-only</span>
+            {/if}
+            <span class="tl-sep" aria-hidden="true"></span>
+            <span class="add">
+              <button type="button" disabled={!canWrite || !selectedTrack || !$can('media.install')}
+                      title={!$can('media.install') ? 'Requires media.install permission' : !canWrite ? 'Read-only access' : selectedTrack ? 'Add an uploaded video or audio clip to the selected track' : 'Select a track first'}
+                      onclick={() => (pickingMedia = true)}>+ media</button>
+              {#if selectedTrack?.generated}
+                <span class="tl-sep" aria-hidden="true"></span>
+                <span class="note-add">
+                  <label class="timing">pitch
+                    <input type="number" min="0" max="127" step="1" bind:value={notePitchDraft}
+                           disabled={!canWrite} aria-label="New note MIDI pitch" />
+                  </label>
+                  <span class="note-badge">{midiNoteName(Number(notePitchDraft))}</span>
+                  <label class="timing">len
+                    <input type="number" min="0.05" step="0.05" bind:value={noteDurationDraft}
+                           disabled={!canWrite} aria-label="New note duration, seconds" />
+                  </label>
+                  <button type="button" disabled={!canWrite}
+                          title={canWrite ? 'Add a note clip at the playhead on this YTPMV track' : 'Read-only access'}
+                          onclick={addNoteClip}>+ note</button>
+                </span>
+              {/if}
+              {#if addNote}<span class="note" role="status">{addNote}</span>{/if}
+            </span>
+            <span class="grow"></span>
+            {#if selectedClips.length > 1}
+              <span class="meta">{selectedClips.length} selected</span>
+            {/if}
+            <button type="button" class:on={project.captions} aria-pressed={project.captions}
+                    disabled={!canWrite} title="Burn clip captions into renders and previews"
+                    onclick={toggleCaptions}>captions: {project.captions ? 'on' : 'off'}</button>
+          </div>
+          <Timeline
+            {tracks}
+            {duration}
+            {selected}
+            selectedClip={selectedClip?.clip ?? null}
+            {selectedClips}
+            bind:playhead
+            {playing}
+            {trackVolumes}
+            canPasteFx={copiedEffects !== null}
+            onselect={(id) => {
+              selected = id;
+              if (selectedClip && selectedClip.track !== id) selectedClip = null;
+              selectedClips = [];
+            }}
+            onselectclip={selectClip}
+            onclipmove={canWrite ? moveClip : undefined}
+            onclipmoveend={canWrite ? endClipMove : undefined}
+            onclipretrack={canWrite ? retrackClip : undefined}
+            onflag={flag}
+            onvolumechange={canWrite ? setTrackVolumeLive : undefined}
+            onclipaction={handleClipAction}
+            onfiledrop={canWrite && $can('media.install') ? handleFileDrop : undefined}
+            empty="Add a track to begin."
+          />
+        </div>
+      </div>
+    </div>
   {:else if !loading && !loadError}
     <div class="start">
       <section class="card start-card">
@@ -1262,6 +2134,8 @@
 
 <style>
   button.on { color: var(--yellow); border-color: var(--yellow); }
+  .studio-subbar { position: sticky; top: 0; z-index: 20; background: var(--bg); }
+  .project-switcher { font-size: .74rem; padding: .2rem 1.4rem .2rem .45rem; max-width: 13rem; }
   .subbar .name { font-size: .8rem; font-weight: 500; }
   .rename { display: inline-flex; align-items: center; gap: .3rem; }
   .rename input { max-width: 14rem; }
@@ -1270,7 +2144,119 @@
   .note { color: var(--amber); font-size: .74rem; }
   .note.err { color: var(--red); }
   .warn { color: var(--red); font-size: .78rem; margin: 0; }
-  .studio { width: min(1440px, 100% - 2rem); margin: 1rem auto 3rem; display: flex; flex-direction: column; gap: 1rem; }
+  .studio { width: min(1720px, 100% - 1.5rem); margin: .75rem auto 2rem; display: flex; flex-direction: column; gap: .75rem; }
+
+  /* Fixed-viewport NLE layout: Preview + Tabbed Side Panel on top, Timeline full width below. */
+  .nle {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 390px;
+    grid-template-areas:
+      "preview side"
+      "timeline timeline";
+    gap: .75rem;
+    align-items: start;
+  }
+  .nle-preview { grid-area: preview; min-width: 0; }
+  .nle-side {
+    grid-area: side;
+    min-width: 0;
+    max-height: clamp(360px, 54vh, 620px);
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+  }
+  .nle-bottom { grid-area: timeline; min-width: 0; }
+  @media (max-width: 1080px) {
+    .nle {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-areas:
+        "preview"
+        "timeline"
+        "side";
+    }
+    .nle-side { max-height: none; overflow-y: visible; }
+  }
+
+  .side-tabs {
+    position: sticky;
+    top: 0;
+    z-index: 4;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 2px;
+    padding: .35rem .45rem;
+    background: var(--surface);
+    border-bottom: 1px solid var(--line);
+  }
+  .side-tabs button {
+    font-size: .72rem;
+    padding: .28rem .4rem;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+  }
+  .side-tabs button:hover:not(.active) { color: var(--text); background: var(--raised); }
+  .side-tabs button.active {
+    color: var(--yellow);
+    background: rgba(255, 229, 0, .1);
+    border-color: rgba(255, 229, 0, .38);
+  }
+  .side-body { padding: .65rem .75rem; min-width: 0; }
+  .side-dock-wrap :global(.card) { background: none; border: 0; box-shadow: none; padding: 0; }
+
+  .media-tab { display: flex; flex-direction: column; gap: .6rem; }
+  .media-tab-bar { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; }
+  .seg { display: inline-flex; gap: 2px; padding: 2px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+  .seg button { font-size: .68rem; padding: .18rem .48rem; border: 1px solid transparent; border-radius: 6px; background: transparent; color: var(--muted); }
+  .seg button:hover:not(.on) { color: var(--text); background: var(--surface); }
+  .seg button.on { color: var(--yellow); background: rgba(255, 229, 0, .1); border-color: rgba(255, 229, 0, .4); }
+  .upload-pill {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    cursor: pointer;
+    background: var(--raised);
+    border: 1px solid var(--line-2);
+    border-radius: 8px;
+    padding: .22rem .55rem;
+    font-size: .72rem;
+    color: var(--text);
+  }
+  .upload-pill:hover:not(.disabled) { border-color: #4a4a52; background: #222226; }
+  .upload-pill.disabled { opacity: .45; cursor: default; }
+  .upload-pill input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
+  .media-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: .4rem; }
+  .media-item {
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+    padding: .35rem .45rem;
+    background: var(--bg);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+  }
+  .media-thumb {
+    width: 48px;
+    height: 32px;
+    object-fit: cover;
+    border-radius: 4px;
+    background: #000;
+    flex: none;
+  }
+  .media-audio-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--raised);
+    color: var(--yellow);
+    font-size: .9rem;
+  }
+  .media-info { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: .1rem; }
+  .media-name { font-size: .74rem; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .media-add-btn { font-size: .7rem; padding: .2rem .5rem; flex: none; }
+
   .start { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 1rem; align-items: start; }
   .start-side { display: flex; flex-direction: column; gap: 1rem; }
   .start-card { padding: 1rem; display: flex; flex-direction: column; gap: .75rem; }
@@ -1283,17 +2269,44 @@
   .recent ul { list-style: none; margin: .4rem 0 0; padding: 0; display: flex; flex-direction: column; gap: .3rem; }
   .recent li { display: flex; gap: .8rem; align-items: baseline; }
   .link { background: none; border: 0; color: var(--blue); padding: 0; cursor: pointer; font-size: .8rem; }
-  .tl-tools { display: flex; align-items: center; gap: .6rem 1rem; flex-wrap: wrap; margin-bottom: .6rem; }
-  .tl-tools .section-label { margin: 0; }
-  .add { display: inline-flex; align-items: center; gap: .35rem; color: var(--dim); font-size: .72rem; }
+
+  .tl-tools { display: flex; align-items: center; gap: .4rem .55rem; flex-wrap: nowrap; overflow-x: auto; margin-bottom: .5rem; }
+  .tl-tools .section-label { margin: 0; flex: none; }
+  .tl-tools > button { font-size: .72rem; padding: .22rem .55rem; flex: none; }
+  .tl-sep { width: 1px; height: 1rem; background: var(--line-2); flex: none; }
+  .add { display: inline-flex; align-items: center; gap: .3rem; flex: none; color: var(--dim); font-size: .72rem; }
   .add button { font-size: .72rem; padding: .22rem .55rem; }
-  .gen-prompt { width: 14rem; font-size: .72rem; padding: .2rem .45rem; }
   .timing { display: inline-flex; align-items: center; gap: .3rem; color: var(--dim); font-size: .72rem; }
-  .timing input { width: 6rem; }
-  .timing button { font-size: .68rem; padding: .15rem .4rem; }
-  .note-add { display: inline-flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
-  .note-add .timing input { width: 4.2rem; }
+  .timing input { width: 5.2rem; font-size: .74rem; padding: .2rem .4rem; text-align: right; font-variant-numeric: tabular-nums; }
+  .timing .track-name-input { width: 10rem; text-align: left; }
+  .timing .track-vol-input { width: 4.5rem; }
+  .timing button { font-size: .68rem; padding: .16rem .42rem; }
+  .note-add { display: inline-flex; align-items: center; gap: .3rem; flex: none; }
+  .note-add .timing input { width: 4rem; }
   .note-badge { color: var(--yellow); font-size: .72rem; font-variant-numeric: tabular-nums; min-width: 2.2ch; }
-  .tl-tools input[type=text] { width: 12rem; }
   .grow { flex: 1; }
+
+  .inspector { display: flex; flex-direction: column; gap: .65rem; }
+  .inspector-empty { margin: 0; color: var(--dim); font-size: .74rem; line-height: 1.45; }
+  .inspector-head { display: flex; flex-direction: column; gap: .45rem; }
+  .inspector-title { display: flex; align-items: center; gap: .45rem; min-width: 0; flex-wrap: wrap; }
+  .inspector-title .section-label { margin: 0; }
+  .inspector-name { font-size: .8rem; font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 24ch; }
+  .track-pill { font-size: .66rem; color: var(--muted); background: var(--raised); border: 1px solid var(--line); border-radius: 999px; padding: .08rem .45rem; white-space: nowrap; }
+  .inspector-actions { display: flex; align-items: center; gap: .3rem; flex-wrap: wrap; }
+  .inspector-actions button { font-size: .7rem; padding: .2rem .48rem; }
+  .btn-pair { display: inline-flex; gap: .2rem; }
+  .btn-pair button { font-size: .7rem; padding: .2rem .45rem; }
+  .inspector-timing { display: flex; align-items: center; gap: .45rem .7rem; flex-wrap: wrap; }
+  .inspector-effects { border-top: 1px solid var(--line); padding-top: .6rem; }
+  .inspector-effects :global(.effects) { background: none; border: 0; border-radius: 0; box-shadow: none; padding: 0; }
+  .track-settings { border-top: 1px solid var(--line); padding-top: .55rem; }
+  .track-settings summary { display: flex; align-items: center; justify-content: space-between; gap: .5rem; cursor: pointer; font-size: .72rem; color: var(--muted); user-select: none; list-style: none; }
+  .track-settings summary::-webkit-details-marker { display: none; }
+  .track-settings summary::before { content: '▸'; margin-right: .4rem; color: var(--dim); transition: transform .15s var(--ease); }
+  .track-settings[open] summary::before { content: '▾'; }
+  .track-settings summary:hover { color: var(--text); }
+  .track-settings[open] summary { margin-bottom: .5rem; }
+  .track-row { display: flex; align-items: center; gap: .45rem .6rem; flex-wrap: wrap; }
+  .track-row button { font-size: .7rem; padding: .2rem .48rem; }
 </style>

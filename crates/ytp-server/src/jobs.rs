@@ -30,8 +30,6 @@ const MAX_TEXT_CHARS: usize = 4000;
 const KEEP_FINISHED: usize = 200;
 const KEEP_FOR: i64 = 7 * 24 * 3600;
 const MAX_VOICES_PER_TEXT: usize = 8;
-const REMOVED_MSG_VOCODE: &str =
-    "the {vocode} effect was removed (the vocoder is being reworked); take it out of the text";
 
 /// What the API shows about a job.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -226,6 +224,32 @@ impl Jobs {
         let g = self.inner.lock().unwrap();
         let running = g.map.values().filter(|e| e.rec.state == JobState::Running).count();
         (running, g.queue.len())
+    }
+
+    /// How many finished jobs are currently retained in memory.
+    pub fn completed_count(&self) -> usize {
+        let g = self.inner.lock().unwrap();
+        g.map.values().filter(|e| !e.rec.active()).count()
+    }
+
+    /// Wait until job `id` leaves Queued/Running or `timeout` elapses.
+    pub async fn wait_for_finish(&self, id: &str, timeout: Duration) -> Option<JobRecord> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let rec = self.get(id)?;
+            if !rec.active() {
+                return Some(rec);
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Some(rec);
+            }
+            let remaining = (deadline - now).min(Duration::from_millis(200));
+            tokio::select! {
+                _ = self.notify.notified() => {}
+                _ = tokio::time::sleep(remaining) => {}
+            }
+        }
     }
 
     /// Is an unfinished render of `owner` playing MIDI file `midi_id`?
@@ -467,6 +491,11 @@ impl Jobs {
         self.pools.lock().unwrap().remove(name);
     }
 
+    /// Forget all cached pools (e.g. on `/api/reload`).
+    pub fn clear_pools(&self) {
+        self.pools.lock().unwrap().clear();
+    }
+
     /// The pool for corpus `name`, built once per version of its database.
     pub(crate) async fn pool(&self, st: &AppState, name: &str) -> Result<Arc<Pool>> {
         let version = st.corpora.version(name).ok_or_else(|| Error::not_found("no such corpus"))?;
@@ -528,6 +557,7 @@ fn stage_progress(stage: &str, done: usize, total: usize) -> (f32, String) {
             format!("encoding part {}/{total}", (done + 1).min(total)),
         ),
         "encoding" => (0.40 + 0.55 * frac, "encoding".into()),
+        "singing" => (0.95, "applying singing / vocoder".into()),
         "joining" => (0.96, "joining the parts".into()),
         "finishing" => (0.95 + 0.04 * frac, "compressing".into()),
         other => (0.0, other.to_string()),
@@ -545,22 +575,12 @@ pub fn check_text(text: &str) -> Result<String> {
             "text is longer than {MAX_TEXT_CHARS} characters"
         )));
     }
-    if ytp_text::tokenize_full(t, &ytp_text::NoLexicon).iter().any(|tok| tok.fx.vocode) {
-        return Err(Error::invalid(REMOVED_MSG_VOCODE));
-    }
     Ok(t.to_string())
 }
 
-/// Reject options that were removed (sing, vocode) instead of ignoring them.
-pub fn check_options(options: &Value) -> Result<()> {
-    let gone = ytp_splice::removed_options(options);
-    if gone.is_empty() {
-        return Ok(());
-    }
-    Err(Error::invalid(format!(
-        "the option(s) {} were removed (singing and the vocoder are being reworked); leave them out",
-        gone.join(", ")
-    )))
+/// Validate generation options.
+pub fn check_options(_options: &Value) -> Result<()> {
+    Ok(())
 }
 
 /// Start the worker tasks.
@@ -734,6 +754,32 @@ fn generate(
         Err(RenderError::Cancelled) => return cancelled(&opts, warnings),
         Err(e) => return fail(e.to_string(), Some(report_json), &opts, warnings),
     }
+
+    let any_vocoded = report.tokens.iter().any(|t| t.vocode) || segments.iter().any(|s| s.vocode);
+    let any_note_marks =
+        report.tokens.iter().any(|t| t.note.is_some()) || segments.iter().any(|s| s.note.is_some());
+    if opts.sing || opts.vocode || any_vocoded || any_note_marks {
+        if cancel.load(Ordering::Relaxed) {
+            return cancelled(&opts, warnings);
+        }
+        progress("singing", 0, 1);
+        if let Err(msg) = apply_sing_vocode(
+            st,
+            rec.owner,
+            &opts,
+            &spans,
+            &report.tokens,
+            out,
+            cancel,
+            &mut warnings,
+        ) {
+            if cancel.load(Ordering::Relaxed) {
+                return cancelled(&opts, warnings);
+            }
+            return fail(msg, Some(report_json), &opts, warnings);
+        }
+    }
+
     let size_bytes = std::fs::metadata(out).map(|m| m.len()).unwrap_or(0);
     Outcome {
         result: Ok(Done {
@@ -746,6 +792,186 @@ fn generate(
         options: Some(opts.to_json()),
         warnings,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_sing_vocode(
+    st: &AppState,
+    owner: i64,
+    opts: &GenerationOptions,
+    spans: &[ytp_splice::WordSpan],
+    tokens: &[ytp_splice::TokenReport],
+    out_mp4: &Path,
+    cancel: &AtomicBool,
+    warnings: &mut Vec<String>,
+) -> std::result::Result<(), String> {
+    use ytp_media::proc::{self, RunError};
+    use ytp_music::sing::{midi_melody, sing_audio, NoteMark, SingOptions, Span};
+
+    const SR: u32 = 44_100;
+
+    let ffmpeg = st
+        .config
+        .ffmpeg
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+
+    // 1. Decode rendered MP4 audio to mono 44100 Hz f32le.
+    let mut dec = std::process::Command::new(&ffmpeg);
+    dec.args(["-v", "error", "-nostdin", "-i"])
+        .arg(out_mp4)
+        .args(["-vn", "-ac", "1", "-ar", "44100", "-f", "f32le", "-"]);
+    let dec_out = proc::run(&mut dec, Duration::from_secs(120), &|| !cancel.load(Ordering::Relaxed))
+        .map_err(|e| match e {
+            RunError::Spawn(err) => format!("ffmpeg unavailable for singing: {err}"),
+            RunError::Timeout => "ffmpeg timed out decoding audio for singing".into(),
+            RunError::Cancelled => "cancelled".into(),
+        })?;
+    if !dec_out.success {
+        return Err(format!(
+            "ffmpeg audio decode failed for singing: {}",
+            proc::trim_stderr(&dec_out.stderr, 500)
+        ));
+    }
+    let audio: Vec<f32> = dec_out
+        .stdout
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    if audio.is_empty() {
+        return Ok(());
+    }
+
+    // 2. Build spans, note marks, and per-word vocode flags.
+    let mut sing_spans = Vec::with_capacity(spans.len());
+    let mut marks = Vec::with_capacity(spans.len());
+    let mut vocoded = Vec::with_capacity(spans.len());
+    for s in spans {
+        sing_spans.push(Span {
+            start: s.start,
+            end: s.end,
+        });
+        let tok = tokens.get(s.i);
+        let mark = tok.and_then(|t| t.note.as_ref()).map(|n| match n {
+            ytp_text::Note::Abs(v) => NoteMark::Abs(*v),
+            ytp_text::Note::Rel(v) => NoteMark::Rel(*v),
+        });
+        marks.push(mark);
+        vocoded.push(tok.is_some_and(|t| t.vocode));
+    }
+
+    // 3. Optional MIDI melody from user's ytpmv library or filesystem path.
+    let melody = if !opts.sing_midi.is_empty() {
+        let part_filter = (!opts.sing_part.is_empty()).then_some(opts.sing_part.as_str());
+        let song = st.ytpmv.load_song(owner, &opts.sing_midi).ok().or_else(|| {
+            let p = Path::new(&opts.sing_midi);
+            if p.is_file() {
+                let bytes = std::fs::read(p).ok()?;
+                let title = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("melody");
+                ytp_music::music::parse(&bytes, title).ok().map(Arc::new)
+            } else {
+                None
+            }
+        });
+        match song {
+            Some(s) => {
+                let notes = midi_melody(&s, part_filter);
+                if notes.is_empty() {
+                    warnings.push(format!("sing_midi {:?} had no pitched notes", opts.sing_midi));
+                    None
+                } else {
+                    Some(notes)
+                }
+            }
+            None => {
+                warnings.push(format!("sing_midi {:?} could not be loaded", opts.sing_midi));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let sing_opts = SingOptions {
+        sing: opts.sing || marks.iter().any(Option::is_some),
+        vocode: opts.vocode,
+        key: opts.sing_key.round() as i32,
+        shape: (opts.sing_shape.round() as usize).min(ytp_music::sing::SHAPES.len() - 1),
+        amount: opts.sing_amount,
+        vibrato: opts.sing_vibrato,
+        cute: opts.sing_cute,
+        melody,
+    };
+
+    // Deterministic u64 seed from opts.seed.
+    let mut seed: u64 = 0xcbf29ce484222325;
+    for b in opts.seed.as_bytes() {
+        seed ^= *b as u64;
+        seed = seed.wrapping_mul(0x100000001b3);
+    }
+
+    let processed = sing_audio(&audio, SR, &sing_spans, &sing_opts, &marks, seed, &vocoded);
+
+    // 4. Write processed f32le PCM and remux AAC 192k stereo over the MP4.
+    let tmp_pcm = out_mp4.with_extension("sing.f32");
+    let tmp_mp4 = out_mp4.with_extension("sing.mp4");
+    struct Guard(PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _g_pcm = Guard(tmp_pcm.clone());
+    let _g_mp4 = Guard(tmp_mp4.clone());
+
+    let mut raw = Vec::with_capacity(processed.len() * 4);
+    for s in processed {
+        raw.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(&tmp_pcm, &raw).map_err(|e| format!("failed to write singing audio: {e}"))?;
+
+    let mut mux = std::process::Command::new(&ffmpeg);
+    mux.args(["-y", "-v", "error", "-nostdin", "-i"])
+        .arg(out_mp4)
+        .args(["-f", "f32le", "-ar", "44100", "-ac", "1", "-i"])
+        .arg(&tmp_pcm)
+        .args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-ac",
+            "2",
+            "-movflags",
+            "+faststart",
+            "-shortest",
+        ])
+        .arg(&tmp_mp4);
+    let mux_out = proc::run(&mut mux, Duration::from_secs(120), &|| !cancel.load(Ordering::Relaxed))
+        .map_err(|e| match e {
+            RunError::Spawn(err) => format!("ffmpeg unavailable for remux: {err}"),
+            RunError::Timeout => "ffmpeg timed out remuxing singing audio".into(),
+            RunError::Cancelled => "cancelled".into(),
+        })?;
+    if !mux_out.success {
+        return Err(format!(
+            "ffmpeg remux failed: {}",
+            proc::trim_stderr(&mux_out.stderr, 500)
+        ));
+    }
+    std::fs::rename(&tmp_mp4, out_mp4).map_err(|e| format!("failed to replace mp4 after singing: {e}"))?;
+    Ok(())
 }
 
 /// Shape of the 202/200 reply to a generate request.

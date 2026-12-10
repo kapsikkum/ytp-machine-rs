@@ -85,9 +85,14 @@ pub fn drawtext(text: &str, font: &str, window: Option<(f64, f64)>) -> String {
     for ch in ['\\', ':'] {
         text = text.replace(ch, &format!("\\{ch}"));
     }
-    let font = font.replace('\\', "/").replace(':', "\\:");
+    let font_opt = if font.is_empty() {
+        String::new()
+    } else {
+        let escaped = font.replace('\\', "/").replace(':', "\\:");
+        format!("fontfile='{escaped}':")
+    };
     let mut f = format!(
-        "drawtext=fontfile='{font}':text='{text}':expansion=none:fontcolor=white:fontsize={size}:borderw=3:bordercolor=black:x=(w-tw)/2:y=h-th-12"
+        "drawtext={font_opt}text='{text}':expansion=none:fontcolor=white:fontsize={size}:borderw=3:bordercolor=black:x=(w-tw)/2:y=h-th-12"
     );
     if let Some((a, b)) = window {
         f.push_str(&format!(":enable='between(t,{a:.3},{b:.3})'"));
@@ -344,5 +349,7 @@ mod tests {
         let f = drawtext("it's a:b\\c", "C:/f.ttf", Some((0.0, 1.0)));
         assert!(f.contains("text='it’s a\\:b\\\\c'"));
         assert!(f.contains("enable='between(t,0.000,1.000)'"));
+        let no_font = drawtext("hi", "", None);
+        assert!(no_font.starts_with("drawtext=text='hi'"));
     }
 }

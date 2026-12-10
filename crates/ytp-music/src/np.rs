@@ -279,6 +279,92 @@ pub fn irfft(spec: &[C64], n: usize) -> Vec<f64> {
     out
 }
 
+/// Preallocated real FFT plans and scratch buffers for size `n`.
+pub struct FftScratch {
+    n: usize,
+    fwd: Arc<dyn RealToComplex<f64>>,
+    inv: Arc<dyn ComplexToReal<f64>>,
+    pub real_buf: Vec<f64>,
+    pub spec_buf: Vec<C64>,
+    fwd_scratch: Vec<C64>,
+    inv_scratch: Vec<C64>,
+}
+
+impl FftScratch {
+    pub fn new(n: usize) -> Self {
+        let n = n.max(1);
+        let (fwd, inv) = plans(n);
+        let fwd_scratch = fwd.make_scratch_vec();
+        let inv_scratch = inv.make_scratch_vec();
+        Self {
+            n,
+            fwd,
+            inv,
+            real_buf: vec![0.0; n],
+            spec_buf: vec![C64::new(0.0, 0.0); n / 2 + 1],
+            fwd_scratch,
+            inv_scratch,
+        }
+    }
+
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    pub fn spec_len(&self) -> usize {
+        self.n / 2 + 1
+    }
+
+    /// `np.fft.rfft(x, n)` into `out` (length `n / 2 + 1`), reusing scratch buffers.
+    pub fn rfft(&mut self, x: &[f64], out: &mut [C64]) {
+        let k = x.len().min(self.n);
+        self.real_buf[..k].copy_from_slice(&x[..k]);
+        self.real_buf[k..self.n].fill(0.0);
+        self.rfft_from_buf(out);
+    }
+
+    /// Forward FFT of `self.real_buf` into `out`. Mutates `self.real_buf` as scratch.
+    pub fn rfft_from_buf(&mut self, out: &mut [C64]) {
+        self.fwd
+            .process_with_scratch(&mut self.real_buf, out, &mut self.fwd_scratch)
+            .expect("rfft");
+    }
+
+    /// Forward FFT of `self.real_buf` into `out` with numpy's float32 rounding.
+    pub fn rfft_f32_from_buf(&mut self, out: &mut [C64]) {
+        self.rfft_from_buf(out);
+        for s in out.iter_mut() {
+            s.re = s.re as f32 as f64;
+            s.im = s.im as f32 as f64;
+        }
+    }
+
+    /// `np.fft.irfft(spec, n)` into `out` (length `n`), reusing scratch buffers.
+    pub fn irfft(&mut self, spec: &[C64], out: &mut [f64]) {
+        let m = self.n / 2 + 1;
+        let k = spec.len().min(m);
+        self.spec_buf[..k].copy_from_slice(&spec[..k]);
+        self.spec_buf[k..m].fill(C64::new(0.0, 0.0));
+        self.irfft_from_buf(out);
+    }
+
+    /// Inverse FFT of `self.spec_buf` into `out` (length `n`). Mutates `self.spec_buf`.
+    pub fn irfft_from_buf(&mut self, out: &mut [f64]) {
+        let m = self.n / 2 + 1;
+        self.spec_buf[0].im = 0.0;
+        if self.n.is_multiple_of(2) {
+            self.spec_buf[m - 1].im = 0.0;
+        }
+        self.inv
+            .process_with_scratch(&mut self.spec_buf, out, &mut self.inv_scratch)
+            .expect("irfft");
+        let scale = 1.0 / self.n as f64;
+        for v in &mut out[..self.n] {
+            *v *= scale;
+        }
+    }
+}
+
 /// `np.fft.rfftfreq(n, 1/sr)` — numpy computes `arange(N) * (1 / (n * d))`.
 pub fn rfftfreq(n: usize, d: f64) -> Vec<f64> {
     let val = 1.0 / (n as f64 * d);

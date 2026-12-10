@@ -204,9 +204,12 @@ impl BotBackend for FakeBackend {
 #[derive(Default)]
 struct FakeTransport {
     sent: Mutex<Vec<String>>,
+    html_sent: Mutex<Vec<(String, String)>>,
     edited: Mutex<Vec<String>>,
     videos: Mutex<Vec<String>>,
+    video_jobs: Mutex<Vec<String>>,
     midi: Mutex<Option<MidiFile>>,
+    lookup: Mutex<Option<MidiRef>>,
 }
 
 #[async_trait]
@@ -220,12 +223,31 @@ impl ChatTransport for FakeTransport {
         Ok(format!("m{}", self.sent.lock().unwrap().len()))
     }
 
+    async fn send_html(
+        &self,
+        _room: &str,
+        text: &str,
+        html: &str,
+        _reply_to: Option<&str>,
+    ) -> BotResult<String> {
+        self.sent.lock().unwrap().push(text.into());
+        self.html_sent
+            .lock()
+            .unwrap()
+            .push((text.into(), html.into()));
+        Ok(format!("m{}", self.sent.lock().unwrap().len()))
+    }
+
     async fn edit(&self, _room: &str, _message_id: &str, text: &str) -> BotResult<()> {
         self.edited.lock().unwrap().push(text.into());
         Ok(())
     }
 
     async fn react(&self, _room: &str, _message_id: &str, _key: &str) {}
+
+    async fn lookup_midi(&self, _room: &str, _event_id: &str) -> Option<MidiRef> {
+        self.lookup.lock().unwrap().clone()
+    }
 
     async fn fetch_midi(&self, _midi: &MidiRef) -> BotResult<MidiFile> {
         self.midi
@@ -244,6 +266,18 @@ impl ChatTransport for FakeTransport {
     ) -> BotResult<()> {
         self.videos.lock().unwrap().push(caption.into());
         Ok(())
+    }
+
+    async fn send_video_for_job(
+        &self,
+        room: &str,
+        file: &EncodedFile,
+        caption: &str,
+        reply_to: Option<&str>,
+        job_id: &str,
+    ) -> BotResult<()> {
+        self.video_jobs.lock().unwrap().push(job_id.into());
+        self.send_video(room, file, caption, reply_to).await
     }
 }
 
@@ -293,6 +327,7 @@ async fn say_runs_the_job_and_uploads_it() {
 
     assert_eq!(transport.videos.lock().unwrap().len(), 1);
     assert_eq!(transport.videos.lock().unwrap()[0], "nice cake");
+    assert_eq!(transport.video_jobs.lock().unwrap()[0], "job-1");
     assert!(transport.edited.lock().unwrap().iter().any(|e| e.contains("✅")));
     let ytp = backend.ytp.lock().unwrap();
     assert_eq!(ytp.len(), 1);
@@ -348,6 +383,85 @@ async fn voice_switching_needs_corpus_edit() {
         .iter()
         .any(|m| m.contains("missing corpus.edit")));
     assert!(transport.videos.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn matrix_admins_restrict_voice_switching_and_hint_in_voices() {
+    let backend = FakeBackend::new(&[Permission::CorpusRead, Permission::CorpusEdit], 60);
+    let transport = FakeTransport::default();
+    let mut policy = open_policy();
+    policy.matrix = MatrixAccess {
+        admins: ["@boss:example.org".to_string()].into_iter().collect(),
+        ..Default::default()
+    };
+    let c = core(backend.clone(), policy);
+
+    c.handle(msg("!ytp voices"), &transport).await;
+    assert!(transport
+        .sent
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .contains("(admins only)"));
+
+    c.handle(msg("!ytp voice other"), &transport).await;
+    assert!(transport
+        .sent
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .contains("Only an admin can switch the voice."));
+    assert!(backend.switched.lock().unwrap().is_none());
+
+    let mut admin_msg = msg("!ytp voice other");
+    admin_msg.user_id = "@boss:example.org".into();
+    c.handle(admin_msg, &transport).await;
+    assert_eq!(backend.switched.lock().unwrap().as_deref(), Some("other"));
+}
+
+#[tokio::test]
+async fn mv_info_sends_pre_html_and_lookup_midi_fallback() {
+    let backend = FakeBackend::new(&[Permission::GenerateYtpmv], 60);
+    let transport = FakeTransport::default();
+    *transport.midi.lock().unwrap() = Some(MidiFile {
+        name: "old.mid".into(),
+        bytes: vec![1, 2, 3],
+    });
+    *transport.lookup.lock().unwrap() = Some(MidiRef {
+        name: "old.mid".into(),
+        key: "mxc://example.org/old".into(),
+    });
+    let mut ask = msg("!ytp mv info");
+    ask.reply_to = Some("$pre-restart-event".into());
+    core(backend, open_policy()).handle(ask, &transport).await;
+
+    let html = transport.html_sent.lock().unwrap();
+    assert_eq!(html.len(), 1);
+    assert!(html[0].1.starts_with("<pre>"));
+    assert!(html[0].1.ends_with("</pre>"));
+    assert!(html[0].0.contains("Never Gonna Give You Up"));
+}
+
+#[tokio::test]
+async fn matrix_cooldown_limits_consecutive_requests() {
+    let backend = FakeBackend::new(&[Permission::GenerateYtp], 60);
+    let transport = FakeTransport::default();
+    let cfg = CoreConfig {
+        cooldown: Some(20),
+        ..CoreConfig::default()
+    };
+    let c = BotCore::new(backend, open_policy(), identity(), cfg);
+    c.handle(msg("!ytp say one"), &transport).await;
+    c.handle(msg("!ytp say two"), &transport).await;
+    assert_eq!(transport.videos.lock().unwrap().len(), 1);
+    assert!(transport
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|m| m.starts_with("❌ Give it")));
 }
 
 #[tokio::test]

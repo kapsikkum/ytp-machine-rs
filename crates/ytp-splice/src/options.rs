@@ -6,6 +6,32 @@ use serde_json::{json, Value};
 pub const WORD_GAP: f64 = 0.03;
 pub const STOP_PAUSE: f64 = 0.50;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpliceMode {
+    Strict,
+    Loose,
+    Desperate,
+}
+
+impl SpliceMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SpliceMode::Strict => "strict",
+            SpliceMode::Loose => "loose",
+            SpliceMode::Desperate => "desperate",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strict" => Some(SpliceMode::Strict),
+            "loose" => Some(SpliceMode::Loose),
+            "desperate" => Some(SpliceMode::Desperate),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerationOptions {
     pub speed: f64,
@@ -16,9 +42,20 @@ pub struct GenerationOptions {
     pub clean_takes: bool,
     pub phrases: bool,
     pub tone_match: f64,
+    pub sing: bool,
+    pub sing_key: f64,
+    pub sing_shape: f64,
+    pub sing_amount: f64,
+    pub sing_vibrato: f64,
+    pub sing_cute: f64,
+    pub sing_midi: String,
+    pub sing_part: String,
+    pub vocode: bool,
     pub pause_style: f64,
     pub chaos: f64,
     pub seed: String,
+    pub splice_mode: Option<SpliceMode>,
+    pub max_units: Option<usize>,
 }
 
 impl Default for GenerationOptions {
@@ -47,20 +84,16 @@ fn as_float(v: &Value) -> Option<f64> {
     }
 }
 
-/// Options of the Python app that this build no longer has: singing and the
-/// vocoder, removed pending a rework.
-pub fn is_removed_option(key: &str) -> bool {
-    key == "sing" || key == "vocode" || key.starts_with("sing_")
+/// All options from the Python app (including singing, vocode, and per-request
+/// splice overrides) are supported; retained as a no-op helper for API parity.
+pub fn is_removed_option(_key: &str) -> bool {
+    false
 }
 
-/// The removed options present in `given` (any value, even `false`), sorted.
-pub fn removed_options(given: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = given
-        .as_object()
-        .map(|o| o.keys().filter(|k| is_removed_option(k)).cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
+/// Deprecated option names present in `given` (always empty now that singing
+/// and vocoding are supported).
+pub fn removed_options(_given: &Value) -> Vec<String> {
+    Vec::new()
 }
 
 impl GenerationOptions {
@@ -88,6 +121,16 @@ impl GenerationOptions {
                 .take(64)
                 .collect()
         };
+        let splice_mode = given
+            .get("splice_mode")
+            .and_then(|v| v.as_str())
+            .and_then(SpliceMode::parse);
+        let max_units = given
+            .get("max_units")
+            .and_then(as_float)
+            .filter(|f| f.is_finite())
+            .map(|f| (f.round() as isize).clamp(2, 24) as usize);
+
         Self {
             speed: num("speed", 1.0, 0.5, 2.0),
             pitch: num("pitch", 0.0, -12.0, 12.0),
@@ -97,20 +140,53 @@ impl GenerationOptions {
             clean_takes: flag("clean_takes", true),
             phrases: flag("phrases", true),
             tone_match: num("tone_match", 0.6, 0.0, 1.0),
+            sing: flag("sing", false),
+            sing_key: num("sing_key", 0.0, 0.0, 11.0),
+            sing_shape: num("sing_shape", 0.0, 0.0, 4.0),
+            sing_amount: num("sing_amount", 1.0, 0.0, 1.0),
+            sing_vibrato: num("sing_vibrato", 0.0, 0.0, 1.0),
+            sing_cute: num("sing_cute", 0.0, 0.0, 1.0),
+            sing_midi: text("sing_midi"),
+            sing_part: text("sing_part"),
+            vocode: flag("vocode", false),
             pause_style: num("pause_style", 0.0, 0.0, 2.0),
             chaos: num("chaos", 0.0, 0.0, 1.0),
             seed: text("seed"),
+            splice_mode,
+            max_units,
         }
     }
 
     pub fn to_json(&self) -> Value {
-        json!({
-            "speed": self.speed, "pitch": self.pitch, "word_gap": self.word_gap,
-            "sentence_pause": self.sentence_pause, "stretch": self.stretch,
-            "clean_takes": self.clean_takes, "phrases": self.phrases,
-            "tone_match": self.tone_match, "pause_style": self.pause_style, "chaos": self.chaos,
+        let mut v = json!({
+            "speed": self.speed,
+            "pitch": self.pitch,
+            "word_gap": self.word_gap,
+            "sentence_pause": self.sentence_pause,
+            "stretch": self.stretch,
+            "clean_takes": self.clean_takes,
+            "phrases": self.phrases,
+            "tone_match": self.tone_match,
+            "sing": self.sing,
+            "sing_key": self.sing_key,
+            "sing_shape": self.sing_shape,
+            "sing_amount": self.sing_amount,
+            "sing_vibrato": self.sing_vibrato,
+            "sing_cute": self.sing_cute,
+            "sing_midi": self.sing_midi,
+            "sing_part": self.sing_part,
+            "vocode": self.vocode,
+            "pause_style": self.pause_style,
+            "chaos": self.chaos,
             "seed": self.seed,
-        })
+        });
+        if let Some(m) = self.splice_mode {
+            v["splice_mode"] = json!(m.as_str());
+        }
+        if let Some(u) = self.max_units {
+            v["max_units"] = json!(u);
+        }
+        v
     }
 }
 
@@ -134,12 +210,41 @@ mod tests {
 
     #[test]
     fn sing_and_vocode_are_gone() {
-        let given = json!({ "speed": 1.2, "sing": false, "sing_key": 3, "vocode": true });
-        assert_eq!(removed_options(&given), vec!["sing", "sing_key", "vocode"]);
-        assert!(removed_options(&json!({ "speed": 1 })).is_empty());
-        assert!(removed_options(&Value::Null).is_empty());
-        // never echoed back, even if a caller slipped one past the check
-        let o = GenerationOptions::from_json(&given).to_json();
-        assert!(o.as_object().unwrap().keys().all(|k| !is_removed_option(k)));
+        let given = json!({
+            "speed": 1.2,
+            "sing": true,
+            "sing_key": 19,
+            "sing_shape": 99,
+            "sing_amount": -1,
+            "sing_vibrato": 0.4,
+            "sing_cute": 2.0,
+            "sing_midi": "song one/a.mid",
+            "sing_part": "lead-1",
+            "vocode": true,
+            "splice_mode": "LOOSE",
+            "max_units": 99
+        });
+        assert!(removed_options(&given).is_empty());
+        assert!(!is_removed_option("sing"));
+        assert!(!is_removed_option("vocode"));
+
+        let parsed = GenerationOptions::from_json(&given);
+        assert!(parsed.sing);
+        assert_eq!(parsed.sing_key, 11.0);
+        assert_eq!(parsed.sing_shape, 4.0);
+        assert_eq!(parsed.sing_amount, 0.0);
+        assert_eq!(parsed.sing_vibrato, 0.4);
+        assert_eq!(parsed.sing_cute, 1.0);
+        assert_eq!(parsed.sing_midi, "songonea.mid");
+        assert_eq!(parsed.sing_part, "lead-1");
+        assert!(parsed.vocode);
+        assert_eq!(parsed.splice_mode, Some(SpliceMode::Loose));
+        assert_eq!(parsed.max_units, Some(24));
+
+        let out = parsed.to_json();
+        assert_eq!(out["sing"], true);
+        assert_eq!(out["vocode"], true);
+        assert_eq!(out["splice_mode"], "loose");
+        assert_eq!(out["max_units"], 24);
     }
 }

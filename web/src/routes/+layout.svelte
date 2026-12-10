@@ -13,6 +13,15 @@
 
   let { children }: { children: Snippet } = $props();
 
+  if (!NAV.some((n) => n.href === '/speak')) {
+    const ytpIdx = NAV.findIndex((n) => n.href === '/ytp');
+    NAV.splice(ytpIdx >= 0 ? ytpIdx + 1 : 3, 0, {
+      href: '/speak',
+      label: 'speak',
+      anyOf: ['generate.ytp']
+    });
+  }
+
   const PUBLIC = ['/login', '/setup'];
 
   onMount(() => {

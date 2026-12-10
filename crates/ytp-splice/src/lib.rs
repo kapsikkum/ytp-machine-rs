@@ -22,8 +22,11 @@ pub mod window;
 
 pub use audio::{AudioCache, AudioProbe, NoAudio};
 pub use model::{Clip, Report, Segment, TokenReport};
-pub use options::{removed_options, GenerationOptions};
-pub use pool::Pool;
+pub use options::{removed_options, GenerationOptions, SpliceMode};
+pub use pool::{
+    PhoneIndex, PhoneOccurrence, Pool, SpliceSource, SuggestContinuation, SuggestResult,
+    SuggestWord,
+};
 pub use project::{project_from_plan, segment_of_clip, segments_from_track, Locator, PlanInfo};
 pub use resolve::{resolve_text, Cancelled, Progress, Runtime};
 pub use rng::PyRandom;

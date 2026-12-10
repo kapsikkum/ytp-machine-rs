@@ -8,6 +8,7 @@
 
 use std::sync::OnceLock;
 
+pub use crate::np::FftScratch;
 use crate::dsp;
 use crate::np::{self, C64};
 
@@ -24,6 +25,8 @@ const PEAK_SPAN: f64 = 0.025;
 const FADE_IN: f64 = 0.002;
 const FADE_OUT: f64 = 0.010;
 const MIN_NOTE: f64 = 0.030;
+const VIBRATO_HZ: f64 = 5.5;
+const VIBRATO_ONSET: f64 = 0.25;
 
 const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 
@@ -98,34 +101,65 @@ struct YinOut {
     rms: f64,
 }
 
-fn yin_frame(frame: &[f64], w: usize, tmin: usize, tmax: usize, sr: u32) -> YinOut {
-    let l = frame.len();
-    let nfft = crate::util::pow2_ceil(l + w);
-    let a = np::rfft(&frame[..w], nfft);
-    let b = np::rfft(frame, nfft);
-    let prod: Vec<C64> = a.iter().zip(b.iter()).map(|(x, y)| x.conj() * *y).collect();
-    let acf_full = np::irfft(&prod, nfft);
-    let acf = &acf_full[..tmax + 1];
+struct YinScratch {
+    fft: FftScratch,
+    a_spec: Vec<C64>,
+    b_spec: Vec<C64>,
+    acf_full: Vec<f64>,
+    cs: Vec<f64>,
+    etau: Vec<f64>,
+    d: Vec<f64>,
+    cmnd: Vec<f64>,
+}
 
-    let mut cs = Vec::with_capacity(l + 1);
-    cs.push(0.0f64);
+impl YinScratch {
+    fn new(l: usize, w: usize, tmax: usize) -> Self {
+        let nfft = crate::util::pow2_ceil(l + w);
+        let fft = FftScratch::new(nfft);
+        let spec_len = fft.spec_len();
+        Self {
+            fft,
+            a_spec: vec![C64::new(0.0, 0.0); spec_len],
+            b_spec: vec![C64::new(0.0, 0.0); spec_len],
+            acf_full: vec![0.0; nfft],
+            cs: Vec::with_capacity(l + 1),
+            etau: vec![0.0; tmax + 1],
+            d: vec![0.0; tmax + 1],
+            cmnd: vec![1.0; tmax + 1],
+        }
+    }
+}
+
+fn yin_frame(frame: &[f64], w: usize, tmin: usize, tmax: usize, sr: u32, sc: &mut YinScratch) -> YinOut {
+    sc.fft.rfft(&frame[..w], &mut sc.a_spec);
+    sc.fft.rfft(frame, &mut sc.b_spec);
+    for (dst, (a, b)) in sc.fft.spec_buf.iter_mut().zip(sc.a_spec.iter().zip(sc.b_spec.iter())) {
+        *dst = a.conj() * *b;
+    }
+    sc.fft.irfft_from_buf(&mut sc.acf_full);
+    let acf = &sc.acf_full[..tmax + 1];
+
+    sc.cs.clear();
+    sc.cs.push(0.0f64);
     let mut run = 0.0f64;
     for v in frame {
         run += v * v;
-        cs.push(run);
+        sc.cs.push(run);
     }
-    let e0 = cs[w];
-    let etau: Vec<f64> = (0..=tmax).map(|tau| cs[tau + w] - cs[tau]).collect();
-    let mut d: Vec<f64> = (0..=tmax).map(|tau| (e0 + etau[tau] - 2.0 * acf[tau]).max(0.0)).collect();
-    d[0] = 0.0;
-    let mut cmnd = vec![1.0f64; tmax + 1];
+    let e0 = sc.cs[w];
+    for (tau, &a) in acf.iter().enumerate().take(tmax + 1) {
+        sc.etau[tau] = sc.cs[tau + w] - sc.cs[tau];
+        sc.d[tau] = (e0 + sc.etau[tau] - 2.0 * a).max(0.0);
+    }
+    sc.d[0] = 0.0;
+    sc.cmnd[0] = 1.0;
     let mut cum = 0.0f64;
     for tau in 1..=tmax {
-        cum += d[tau];
-        cmnd[tau] = d[tau] * tau as f64 / cum.max(1e-12);
+        cum += sc.d[tau];
+        sc.cmnd[tau] = sc.d[tau] * tau as f64 / cum.max(1e-12);
     }
 
-    let sub = &cmnd[tmin..tmax];
+    let sub = &sc.cmnd[tmin..tmax];
     let first_below = sub.iter().position(|v| *v < YIN_THRESH);
     let mut t = match first_below {
         Some(i) => i,
@@ -146,8 +180,9 @@ fn yin_frame(frame: &[f64], w: usize, tmin: usize, tmax: usize, sr: u32) -> YinO
     }
     let mut tau = t + tmin;
 
+    let etau = &sc.etau;
     let ncc = |k: usize| acf[k] / (e0 * etau[k]).max(1e-20).sqrt();
-    let aperiodicity = cmnd[tau];
+    let aperiodicity = sc.cmnd[tau];
     let lo = tau as i64 - 2;
     let mut best_k = (lo.clamp(tmin as i64, tmax as i64 - 1)) as usize;
     let mut best_v = ncc(best_k);
@@ -183,8 +218,9 @@ pub fn track_f0(x: &[f32], sr: u32, fmin: f64, fmax: f64, aperiodic: f64) -> F0T
     let mut f0 = Vec::with_capacity(n);
     let mut ap = Vec::with_capacity(n);
     let mut rms = Vec::with_capacity(n);
+    let mut scratch = YinScratch::new(l, w, tmax);
     for i in 0..n {
-        let o = yin_frame(&xd[i * hop..i * hop + l], w, tmin, tmax, sr);
+        let o = yin_frame(&xd[i * hop..i * hop + l], w, tmin, tmax, sr, &mut scratch);
         f0.push(o.f0);
         ap.push(o.aperiodicity);
         rms.push(o.rms);
@@ -511,16 +547,20 @@ pub struct Voice {
 
 impl Voice {
     pub fn new(x: &[f32], sr: u32) -> Self {
-        Self::with_aperiodic(x, sr, APERIODIC)
+        Self::new_with_aperiodic(x, sr, APERIODIC)
+    }
+
+    pub fn new_with_aperiodic(audio: &[f32], sr: u32, aperiodic: f64) -> Self {
+        let track = track_f0(audio, sr, FMIN, FMAX, aperiodic);
+        let info = describe(&track, audio.len() as f64 / sr as f64);
+        let marks = pitch_marks(audio, &track, sr);
+        let vt: Vec<f64> = track.times.iter().zip(track.voiced.iter()).filter(|(_, v)| **v).map(|(t, _)| *t).collect();
+        let (v0, v1) = if vt.is_empty() { (0.0, 0.0) } else { (vt[0], vt[vt.len() - 1]) };
+        Voice { x: audio.to_vec(), sr, track, info, marks, v0, v1, peak: OnceLock::new() }
     }
 
     pub fn with_aperiodic(x: &[f32], sr: u32, aperiodic: f64) -> Self {
-        let track = track_f0(x, sr, FMIN, FMAX, aperiodic);
-        let info = describe(&track, x.len() as f64 / sr as f64);
-        let marks = pitch_marks(x, &track, sr);
-        let vt: Vec<f64> = track.times.iter().zip(track.voiced.iter()).filter(|(_, v)| **v).map(|(t, _)| *t).collect();
-        let (v0, v1) = if vt.is_empty() { (0.0, 0.0) } else { (vt[0], vt[vt.len() - 1]) };
-        Voice { x: x.to_vec(), sr, track, info, marks, v0, v1, peak: OnceLock::new() }
+        Self::new_with_aperiodic(x, sr, aperiodic)
     }
 
     pub fn duration(&self) -> f64 {
@@ -602,6 +642,80 @@ impl Voice {
         (y, warp)
     }
 
+    /// Re-pitch the sample in place onto `target_hz` with partial pitch
+    /// correction (`amount` in 0..=1), vibrato depth in semitones (`vibrato`),
+    /// and grain squeeze / cepstral formant shifting (`formant`).
+    pub fn sung(&self, target_hz: f64, amount: f64, vibrato: f64, formant: f64) -> Vec<f32> {
+        self.sung_len(target_hz, self.x.len(), amount, vibrato, formant, true)
+    }
+
+    /// Like [`Voice::sung`], for an explicit output length `n_out` and formant preservation flag.
+    pub fn sung_len(
+        &self,
+        target_hz: f64,
+        n_out: usize,
+        amount: f64,
+        vibrato: f64,
+        formant: f64,
+        preserve_formants: bool,
+    ) -> Vec<f32> {
+        let sr = self.sr;
+        let sr_f = sr as f64;
+        let x = &self.x;
+        let Marks { marks, periods, voiced: mv } = &self.marks;
+        let mut y = vec![0.0f32; n_out];
+        if n_out == 0 || x.is_empty() {
+            return y;
+        }
+        if marks.is_empty() || !target_hz.is_finite() || target_hz <= 0.0 {
+            let k = n_out.min(x.len());
+            y[..k].copy_from_slice(&x[..k]);
+            return y;
+        }
+        let max_period = periods.iter().cloned().fold(0.0f64, f64::max);
+        let longest = max_period.max(sr_f / target_hz) * 2.0f64.powf(1.0 + vibrato.abs() / 12.0);
+        let unv = (UNVOICED_STEP * sr_f) as usize;
+        let max_h2 = (max_period / formant.max(0.1)).ceil() as usize;
+        let pad = (longest as usize).max(max_h2) + unv + 4;
+        let mut out = vec![0.0f64; n_out + 2 * pad];
+        let mut t = 0.0f64;
+        while t < n_out as f64 && t < x.len() as f64 {
+            let mut k = marks.partition_point(|m| (*m as f64) < t);
+            if k >= marks.len() || (k > 0 && t - (marks[k - 1] as f64) < (marks[k] as f64) - t) {
+                k -= 1;
+            }
+            let c = np::round_i64(t) + pad as i64;
+            if mv[k] {
+                let p = periods[k];
+                let mut h = (sr_f / p).powf(1.0 - amount) * target_hz.powf(amount);
+                if vibrato != 0.0 {
+                    let ts = t / sr_f;
+                    h *= 2.0f64.powf(
+                        vibrato
+                            * (ts / VIBRATO_ONSET).min(1.0)
+                            * (2.0 * std::f64::consts::PI * VIBRATO_HZ * ts).sin()
+                            / 12.0,
+                    );
+                }
+                let pt = sr_f / h;
+                let half = np::round_i64(p).max(2) as usize;
+                let (g, h2) = voiced_grain(x, marks[k], half, formant, preserve_formants);
+                let gain = (pt / h2 as f64).min(1.0);
+                add_grain(&mut out, c - h2 as i64, &g, gain);
+                t += pt;
+            } else {
+                let g = grain(x, np::round_i64(t), unv);
+                add_grain(&mut out, c - unv as i64, &g, 1.0);
+                t += unv as f64;
+            }
+        }
+        for (dst, src) in y.iter_mut().zip(out[pad..pad + n_out].iter()) {
+            *dst = *src as f32;
+        }
+        fade(&mut y, sr, Some(n_out.min(x.len())));
+        y
+    }
+
     fn psola(&self, target_hz: f64, n_out: usize, warp: &Warp, formant: f64) -> Vec<f32> {
         let sr = self.sr as f64;
         let x = &self.x;
@@ -625,35 +739,56 @@ impl Voice {
             if voiced[k] {
                 let held = warp.hold > 0.0 && warp.v0 <= t / sr && t / sr < warp.v0 + warp.hold;
                 let half = (np::round_i64(if held { warp.p } else { periods[k] })).max(2) as usize;
-                let g_orig = grain(x, marks[k], half);
-                let h2 = (np::round_i64(half as f64 / formant)).max(2) as usize;
-                let g: Vec<f64> = if h2 != half {
-                    let pos = np::linspace(0.0, (2 * half - 1) as f64, 2 * h2);
-                    np::interp_arange(&pos, &g_orig)
-                } else {
-                    g_orig.clone()
-                };
-                let g = if formant != 1.0 && g.len() >= 16 {
-                    formant_correct(&g, &g_orig, formant)
-                } else {
-                    g
-                };
+                let (g, h2) = voiced_grain(x, marks[k], half, formant, true);
                 let gain = (pt / h2 as f64).min(1.0);
-                let start = (c - h2 as i64) as usize;
-                for (i, v) in g.iter().enumerate() {
-                    out[start + i] += v * gain;
-                }
+                add_grain(&mut out, c - h2 as i64, &g, gain);
                 t += pt;
             } else {
                 let g = grain(x, np::round_i64(src), unv_half);
-                let start = (c - unv_half as i64) as usize;
-                for (i, v) in g.iter().enumerate() {
-                    out[start + i] += v;
-                }
+                add_grain(&mut out, c - unv_half as i64, &g, 1.0);
                 t += unv_half as f64;
             }
         }
         out[pad..pad + n_out].iter().map(|v| *v as f32).collect()
+    }
+}
+
+fn voiced_grain(
+    x: &[f32],
+    mark: i64,
+    half: usize,
+    formant: f64,
+    preserve_formants: bool,
+) -> (Vec<f64>, usize) {
+    let g_orig = grain(x, mark, half);
+    let h2 = np::round_i64(half as f64 / formant).max(2) as usize;
+    let g: Vec<f64> = if h2 != half {
+        let pos = np::linspace(0.0, (2 * half - 1) as f64, 2 * h2);
+        np::interp_arange(&pos, &g_orig)
+    } else {
+        g_orig.clone()
+    };
+    let g = if preserve_formants && formant != 1.0 && g.len() >= 16 {
+        formant_correct(&g, &g_orig, formant)
+    } else {
+        g
+    };
+    (g, h2)
+}
+
+fn add_grain(out: &mut [f64], start_i: i64, g: &[f64], gain: f64) {
+    if start_i >= 0 && (start_i as usize) + g.len() <= out.len() {
+        let start = start_i as usize;
+        for (dst, src) in out[start..start + g.len()].iter_mut().zip(g.iter()) {
+            *dst += src * gain;
+        }
+    } else {
+        for (idx, src) in g.iter().enumerate() {
+            let pos = start_i + idx as i64;
+            if pos >= 0 && (pos as usize) < out.len() {
+                out[pos as usize] += src * gain;
+            }
+        }
     }
 }
 

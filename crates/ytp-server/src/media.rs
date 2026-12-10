@@ -12,8 +12,9 @@
 //! (a crash between the two writes): that is the "orphan" report, and it never
 //! deletes anything.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use std::time::Duration;
 
 use rand::Rng;
@@ -155,15 +156,24 @@ fn clean_name(raw: &str) -> String {
         .to_string()
 }
 
-/// The media store. Only a path: it is cheap to make per request.
+/// The media store with an in-memory sidecar metadata cache.
 pub struct Service {
     root: PathBuf,
+    cache: RwLock<HashMap<(i64, String), Asset>>,
 }
 
 impl Service {
     pub fn new(data_dir: &Path) -> Self {
         Self {
             root: data_dir.join("media"),
+            cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Evict all cached sidecar metadata (e.g. on `/api/reload`).
+    pub fn clear_cache(&self) {
+        if let Ok(mut g) = self.cache.write() {
+            g.clear();
         }
     }
 
@@ -199,12 +209,26 @@ impl Service {
         if !valid_id(id) {
             return None;
         }
+        let key = (owner, id.to_string());
+        if let Ok(g) = self.cache.read() {
+            if let Some(cached) = g.get(&key) {
+                if is_regular_file(&self.file(owner, id, &cached.ext)) {
+                    return Some(cached.clone());
+                }
+            }
+        }
         let dir = self.owner_dir(owner);
         let sidecar = self.sidecar(owner, id);
         if let Ok(bytes) = std::fs::read(&sidecar) {
             if let Ok(asset) = serde_json::from_slice::<Asset>(&bytes) {
                 if is_regular_file(&self.file(owner, id, &asset.ext)) {
+                    if let Ok(mut g) = self.cache.write() {
+                        g.insert(key, asset.clone());
+                    }
                     return Some(asset);
+                }
+                if let Ok(mut g) = self.cache.write() {
+                    g.remove(&key);
                 }
                 return None;
             }
@@ -226,7 +250,7 @@ impl Service {
                 continue;
             }
             let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-            return Some(Asset {
+            let asset = Asset {
                 id: id.to_string(),
                 name: file_name.to_string(),
                 ext,
@@ -238,7 +262,14 @@ impl Service {
                 video_codec: None,
                 audio_codec: None,
                 uploaded_at: modified(&path),
-            });
+            };
+            if let Ok(mut g) = self.cache.write() {
+                g.insert(key, asset.clone());
+            }
+            return Some(asset);
+        }
+        if let Ok(mut g) = self.cache.write() {
+            g.remove(&key);
         }
         None
     }
@@ -469,7 +500,42 @@ impl Service {
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
+        if let Ok(mut g) = self.cache.write() {
+            g.insert((owner, id), asset.clone());
+        }
         Ok(asset)
+    }
+
+    /// Copy an existing file on disk into the media spool and install it as a
+    /// new asset of `owner` without moving or modifying `src`.
+    pub fn install_from_path(
+        &self,
+        owner: i64,
+        src: &Path,
+        filename: &str,
+        name: Option<&str>,
+        encoder: &Encoder,
+    ) -> Result<Asset> {
+        let bytes = std::fs::metadata(src).map_err(Error::from)?.len();
+        if bytes == 0 {
+            return Err(Error::invalid("that file is empty"));
+        }
+        if bytes > MAX_MEDIA_BYTES as u64 {
+            return Err(Error::TooLarge(format!(
+                "the file is over the {} MB limit",
+                MAX_MEDIA_BYTES >> 20
+            )));
+        }
+        let spool = self.upload_path();
+        if let Err(e) = std::fs::copy(src, &spool) {
+            let _ = std::fs::remove_file(&spool);
+            return Err(Error::from(e));
+        }
+        let res = self.install(owner, &spool, filename, name, encoder);
+        if res.is_err() {
+            let _ = std::fs::remove_file(&spool);
+        }
+        res
     }
 
     /// Delete `owner`'s asset; the asset that went.
@@ -480,6 +546,9 @@ impl Service {
         std::fs::remove_file(self.file(owner, id, &asset.ext)).map_err(Error::from)?;
         let _ = std::fs::remove_file(self.sidecar(owner, id));
         let _ = std::fs::remove_file(self.thumb_path(owner, id));
+        if let Ok(mut g) = self.cache.write() {
+            g.remove(&(owner, id.to_string()));
+        }
         Ok(asset)
     }
 

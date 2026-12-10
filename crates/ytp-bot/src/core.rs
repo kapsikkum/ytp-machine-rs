@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 use ytp_auth::{Permission, Throttle, Throttled};
@@ -30,6 +31,8 @@ pub struct CoreConfig {
     /// Longest song a chat command may make, in seconds.
     pub mv_max_seconds: f64,
     pub max_in_flight: usize,
+    /// Optional per-user cooldown (in seconds) between heavy non-info requests.
+    pub cooldown: Option<u64>,
 }
 
 impl Default for CoreConfig {
@@ -38,6 +41,7 @@ impl Default for CoreConfig {
             prefix: DEFAULT_PREFIX.to_string(),
             mv_max_seconds: 120.0,
             max_in_flight: MAX_IN_FLIGHT,
+            cooldown: None,
         }
     }
 }
@@ -50,15 +54,19 @@ struct MidiMemory {
 }
 
 impl MidiMemory {
-    fn remember(&mut self, room: &str, event_id: &str, midi: MidiRef) {
-        self.by_event.insert(event_id.to_string(), midi.clone());
+    fn remember_event(&mut self, event_id: &str, midi: MidiRef) {
+        self.by_event.insert(event_id.to_string(), midi);
         self.order.push_back(event_id.to_string());
-        self.by_room.insert(room.to_string(), midi);
         while self.order.len() > MAX_MIDI_EVENTS {
             if let Some(old) = self.order.pop_front() {
                 self.by_event.remove(&old);
             }
         }
+    }
+
+    fn remember(&mut self, room: &str, event_id: &str, midi: MidiRef) {
+        self.remember_event(event_id, midi.clone());
+        self.by_room.insert(room.to_string(), midi);
         if self.by_room.len() > MAX_ROOMS {
             if let Some(old) = self.by_room.keys().next().cloned() {
                 self.by_room.remove(&old);
@@ -66,12 +74,11 @@ impl MidiMemory {
         }
     }
 
-    fn get(&self, room: &str, reply_to: Option<&str>) -> Option<MidiRef> {
-        if let Some(id) = reply_to {
-            if let Some(m) = self.by_event.get(id) {
-                return Some(m.clone());
-            }
-        }
+    fn by_event(&self, event_id: &str) -> Option<MidiRef> {
+        self.by_event.get(event_id).cloned()
+    }
+
+    fn by_room(&self, room: &str) -> Option<MidiRef> {
         self.by_room.get(room).cloned()
     }
 }
@@ -82,6 +89,8 @@ pub struct BotCore {
     service: AppIdentity,
     config: CoreConfig,
     throttle: Throttle,
+    cooldown: Mutex<Option<u64>>,
+    last_request: Mutex<HashMap<String, Instant>>,
     midi: Mutex<MidiMemory>,
     busy: Mutex<HashSet<String>>,
     voice: Mutex<Option<String>>,
@@ -94,16 +103,24 @@ impl BotCore {
         service: AppIdentity,
         config: CoreConfig,
     ) -> Self {
+        let cooldown = config.cooldown;
         Self {
             backend,
             policy,
             service,
             config,
             throttle: Throttle::default(),
+            cooldown: Mutex::new(cooldown),
+            last_request: Mutex::new(HashMap::new()),
             midi: Mutex::new(MidiMemory::default()),
             busy: Mutex::new(HashSet::new()),
             voice: Mutex::new(None),
         }
+    }
+
+    /// Update the per-user heavy-command cooldown in seconds (`None` disables).
+    pub fn set_cooldown(&self, secs: Option<u64>) {
+        *self.cooldown.lock().unwrap() = secs;
     }
 
     pub fn prefix(&self) -> &str {
@@ -200,6 +217,15 @@ impl BotCore {
             _ => {}
         }
 
+        if cmd.name == CommandName::Voice
+            && event.platform == Platform::Matrix
+            && !self.policy.matrix_voice_admin(&event.user_id)
+        {
+            self.reply(transport, &event, "Only an admin can switch the voice.")
+                .await;
+            return;
+        }
+
         let roles = match event.platform {
             Platform::Matrix => self.policy.matrix_roles(),
             Platform::Discord => self.policy.discord_roles(&event.role_ids),
@@ -269,8 +295,35 @@ impl BotCore {
             // `mv info` only reads and uploads a MIDI file, which the server
             // does not count as a request either.
             if cmd.name != CommandName::Info {
+                let cooldown = *self.cooldown.lock().unwrap();
+                if let Some(cd) = cooldown {
+                    if cd > 0 {
+                        let wait = {
+                            let last = self.last_request.lock().unwrap();
+                            last.get(&user_key).and_then(|at| {
+                                let elapsed = at.elapsed().as_secs_f64();
+                                if elapsed < cd as f64 {
+                                    Some((cd as f64 - elapsed).ceil().max(1.0) as u64)
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        if let Some(secs) = wait {
+                            self.busy.lock().unwrap().remove(&user_key);
+                            self.reply(transport, &event, &format!("❌ Give it {secs}s."))
+                                .await;
+                            return;
+                        }
+                    }
+                }
                 match self.throttle.take_key(&user_key, quota.requests_per_minute) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        self.last_request
+                            .lock()
+                            .unwrap()
+                            .insert(user_key.clone(), Instant::now());
+                    }
                     Err(Throttled::Off) => {
                         self.busy.lock().unwrap().remove(&user_key);
                         self.reply(
@@ -344,11 +397,22 @@ impl BotCore {
         event: &ChatEvent,
         transport: &dyn ChatTransport,
     ) -> BotResult<MidiFile> {
-        let found = self
-            .midi
-            .lock()
-            .unwrap()
-            .get(&event.room, event.reply_to.as_deref());
+        let mut found = if let Some(reply_id) = event.reply_to.as_deref() {
+            self.midi.lock().unwrap().by_event(reply_id)
+        } else {
+            None
+        };
+        if found.is_none() {
+            if let Some(reply_id) = event.reply_to.as_deref() {
+                if let Some(m) = transport.lookup_midi(&event.room, reply_id).await {
+                    self.midi.lock().unwrap().remember_event(reply_id, m.clone());
+                    found = Some(m);
+                }
+            }
+        }
+        if found.is_none() {
+            found = self.midi.lock().unwrap().by_room(&event.room);
+        }
         let Some(midi) = found else {
             return Err(BotError::user(
                 "Post a MIDI file here first (or reply to one), then ask again.",
@@ -563,8 +627,19 @@ impl BotCore {
             .backend
             .ytpmv_info(&self.service, &midi, voice.as_deref())
             .await?;
-        self.reply(transport, event, &info_text(&song, &self.config.prefix))
-            .await;
+        let text = info_text(&song, &self.config.prefix);
+        let html = format!(
+            "<pre>{}</pre>",
+            text.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        );
+        if let Err(e) = transport
+            .send_html(&event.room, &text, &html, event.event_id.as_deref())
+            .await
+        {
+            tracing::warn!(error = %e, room = %event.room, "could not send a chat reply");
+        }
         Ok(())
     }
 
@@ -587,9 +662,12 @@ impl BotCore {
                     .unwrap_or_else(|| "? words".into())
             ));
         }
+        let admins_only =
+            event.platform == Platform::Matrix && !self.policy.matrix.admins.is_empty();
         lines.push(format!(
-            "\n{} voice <name> to switch",
-            self.config.prefix
+            "\n{} voice <name> to switch{}",
+            self.config.prefix,
+            if admins_only { " (admins only)" } else { "" }
         ));
         self.reply(transport, event, &lines.join("\n")).await;
         Ok(())
@@ -644,7 +722,7 @@ impl BotCore {
             .encode_result(&self.service, job_id, &preset)
             .await?;
         let sent = transport
-            .send_video(&event.room, &file, caption, event.event_id.as_deref())
+            .send_video_for_job(&event.room, &file, caption, event.event_id.as_deref(), job_id)
             .await;
         self.backend.release(&file).await;
         sent

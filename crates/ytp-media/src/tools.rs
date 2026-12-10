@@ -14,10 +14,76 @@ use crate::proc::{self, RunError};
 const FONTS: &[&str] = &[
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/run/current-system/sw/share/X11/fonts/DejaVuSans-Bold.ttf",
+    "/run/current-system/sw/share/X11/fonts/DejaVuSans.ttf",
+    "/run/current-system/sw/share/X11/fonts/LiberationSans-Bold.ttf",
+    "/run/current-system/sw/share/fonts/truetype/DejaVuSans-Bold.ttf",
+    "/run/current-system/sw/share/fonts/truetype/DejaVuSans.ttf",
     "C:/Windows/Fonts/arialbd.ttf",
     "C:/Windows/Fonts/arial.ttf",
     "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
 ];
+
+fn fc_match_font(pattern: &str) -> Option<String> {
+    let mut cmd = std::process::Command::new("fc-match");
+    cmd.args(["-f", "%{file}", pattern]);
+    let out = proc::run(&mut cmd, Duration::from_secs(5), &|| true).ok()?;
+    if !out.success {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if path.is_empty() {
+        return None;
+    }
+    let p = Path::new(&path);
+    let is_font = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc"));
+    if is_font && p.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn detect_system_font() -> Option<String> {
+    static SYSTEM_FONT: OnceLock<Option<String>> = OnceLock::new();
+    SYSTEM_FONT
+        .get_or_init(|| {
+            if let Some(p) = FONTS.iter().find(|p| Path::new(p).is_file()) {
+                return Some((*p).to_string());
+            }
+            // Nix user/system profiles when fonts aren't in /usr/share/fonts.
+            let mut profile_dirs: Vec<PathBuf> = Vec::new();
+            if let Ok(user) = std::env::var("USER") {
+                profile_dirs.push(PathBuf::from(format!("/etc/profiles/per-user/{user}/share/fonts")));
+                profile_dirs.push(PathBuf::from(format!("/etc/profiles/per-user/{user}/share/X11/fonts")));
+            }
+            if let Ok(home) = std::env::var("HOME") {
+                profile_dirs.push(PathBuf::from(&home).join(".nix-profile/share/fonts"));
+                profile_dirs.push(PathBuf::from(&home).join(".local/share/fonts"));
+            }
+            for dir in profile_dirs {
+                for name in ["DejaVuSans-Bold.ttf", "DejaVuSans.ttf", "LiberationSans-Bold.ttf"] {
+                    let cand = dir.join(name);
+                    if cand.is_file() {
+                        return Some(cand.to_string_lossy().into_owned());
+                    }
+                    let tt = dir.join("truetype").join(name);
+                    if tt.is_file() {
+                        return Some(tt.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            fc_match_font("DejaVu Sans:bold")
+                .or_else(|| fc_match_font("sans:bold"))
+                .or_else(|| fc_match_font("sans"))
+        })
+        .clone()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoder {
@@ -124,7 +190,7 @@ impl Tools {
                         return Some(p);
                     }
                 }
-                let found = FONTS.iter().find(|p| Path::new(p).is_file()).map(|p| p.to_string());
+                let found = detect_system_font();
                 if found.is_none() {
                     tracing::warn!("no font found for captions; they will be skipped");
                 }
@@ -221,5 +287,18 @@ impl GraphEnv for Tools {
 
     fn font(&self) -> Option<String> {
         self.caption_font()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caption_font_finds_installed_font() {
+        let tools = Tools::new("ffmpeg");
+        if let Some(path) = tools.caption_font() {
+            assert!(Path::new(&path).is_file(), "detected font missing: {path}");
+        }
     }
 }

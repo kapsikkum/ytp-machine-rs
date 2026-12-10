@@ -1,7 +1,8 @@
 //! The PC sound card FM chips: OPL2 (YM3812) and OPL3 (YMF262)
 //! (port of `app/ytpmv/opl.py`). Patches are Freedoom's GENMIDI lump, embedded.
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::gb::cdiv;
 use crate::np::{self, C64};
@@ -56,7 +57,7 @@ fn exp_table() -> &'static [i64; 256] {
     })
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Operator {
     pub am: bool,
     pub vib: bool,
@@ -91,7 +92,7 @@ impl Operator {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Voice {
     pub modulator: Operator,
     pub carrier: Operator,
@@ -100,7 +101,7 @@ pub struct Voice {
     pub note_offset: i64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Instrument {
     pub name: String,
     pub voices: Vec<Voice>,
@@ -283,141 +284,259 @@ fn envelope(op: &Operator, n: usize, off: usize, ksv: i64, ksl_units: i64, extra
             }
         }
     }
-    let add = (op.tl << 2) as f64 + (ksl_units >> KSL_SHIFT[op.ksl]) as f64;
-    env.iter().map(|e| (e + add + extra_tl).min(511.0)).collect()
+    let add = (op.tl << 2) as f64 + (ksl_units >> KSL_SHIFT[op.ksl]) as f64 + extra_tl;
+    for e in &mut env {
+        *e = (*e + add).min(511.0);
+    }
+    env
 }
 
-fn tremolo(n: usize) -> Vec<f64> {
-    (0..n)
-        .map(|i| {
-            let pos = (i / 64) % 210;
-            (if pos < 105 { pos } else { 210 - pos } >> 4) as f64
-        })
-        .collect()
+#[inline]
+fn trem_at(i: usize) -> f64 {
+    let pos = (i / 64) % 210;
+    (if pos < 105 { pos } else { 210 - pos } >> 4) as f64
 }
 
-fn render_voice(voice: &Voice, note: f64, n: usize, off: usize, level_units: f64, opl3: bool) -> Vec<f64> {
+#[inline]
+fn vib_at(i: usize, rng: i64) -> i64 {
+    let vp = ((i / 1024) & 7) as i64;
+    let v = if vp % 4 == 0 {
+        0
+    } else if vp % 2 == 1 {
+        rng >> 1
+    } else if vp % 4 == 2 {
+        rng
+    } else {
+        0
+    };
+    v * if vp >= 4 { -1 } else { 1 }
+}
+
+fn render_voice_into(
+    voice: &Voice,
+    note: f64,
+    n: usize,
+    off: usize,
+    level_units: f64,
+    opl3: bool,
+    out: &mut [f64],
+) {
     let hz = 440.0 * 2.0f64.powf((note - 69.0) / 12.0);
     let (fnum, block) = fnum_block(hz);
     let ksv = (block << 1) | ((fnum >> 9) & 1);
     let ksl_units = ((KSL_ROM[(fnum >> 6) as usize] << 2) - ((8 - block) << 5)).max(0);
     let rng = ((fnum >> 7) & 7) >> 1;
-    let vib: Vec<i64> = (0..n)
-        .map(|i| {
-            let vp = ((i / 1024) & 7) as i64;
-            let v = if vp % 4 == 0 {
-                0
-            } else if vp % 2 == 1 {
-                rng >> 1
-            } else if vp % 4 == 2 {
-                rng
-            } else {
-                0
-            };
-            v * if vp >= 4 { -1 } else { 1 }
-        })
-        .collect();
 
-    let phase = |op: &Operator| -> Vec<i64> {
-        let mut acc = 0i64;
-        (0..n)
-            .map(|i| {
-                let f = fnum + if op.vib { vib[i] } else { 0 };
-                acc += (((f << block) >> 1) * MULT[op.mult]) >> 1;
-                acc >> 9
-            })
-            .collect()
-    };
     let wave = |w: i32| if opl3 { w } else { w & 3 };
-    let trem = tremolo(n);
     let (m, c) = (&voice.modulator, &voice.carrier);
     let mut m_env = envelope(m, n, off, ksv, ksl_units, if voice.additive { level_units } else { 0.0 });
     let mut c_env = envelope(c, n, off, ksv, ksl_units, level_units);
     if m.am {
-        for (e, t) in m_env.iter_mut().zip(trem.iter()) {
-            *e = (*e + t).min(511.0);
+        for (i, e) in m_env.iter_mut().enumerate() {
+            *e = (*e + trem_at(i)).min(511.0);
         }
     }
     if c.am {
-        for (e, t) in c_env.iter_mut().zip(trem.iter()) {
-            *e = (*e + t).min(511.0);
+        for (i, e) in c_env.iter_mut().enumerate() {
+            *e = (*e + trem_at(i)).min(511.0);
         }
     }
 
-    let pm = phase(m);
     let mw = wave(m.wave);
-    let mut modl: Vec<i64> = pm.iter().zip(m_env.iter()).map(|(p, e)| wave_sample(*p, *e, mw)).collect();
-    if voice.feedback != 0 {
-        let shift = 9 - voice.feedback;
-        for _ in 0..6 {
-            let next: Vec<i64> = (0..n)
-                .map(|i| {
-                    let prev = if i >= 1 { modl[i - 1] } else { 0 };
-                    let prev2 = if i >= 2 { modl[i - 2] } else { 0 };
-                    wave_sample(pm[i] + ((prev + prev2) >> shift), m_env[i], mw)
-                })
-                .collect();
-            modl = next;
-        }
-    }
-    let pc = phase(c);
     let cw = wave(c.wave);
-    (0..n)
-        .map(|i| {
-            if voice.additive {
-                (modl[i] + wave_sample(pc[i], c_env[i], cw)) as f64
+    let mut acc_c = 0i64;
+    if voice.feedback == 0 {
+        let mut acc_m = 0i64;
+        for i in 0..n {
+            let fm = fnum + if m.vib { vib_at(i, rng) } else { 0 };
+            acc_m += (((fm << block) >> 1) * MULT[m.mult]) >> 1;
+            let mod_val = wave_sample(acc_m >> 9, m_env[i], mw);
+
+            let fc = fnum + if c.vib { vib_at(i, rng) } else { 0 };
+            acc_c += (((fc << block) >> 1) * MULT[c.mult]) >> 1;
+            let pc_val = acc_c >> 9;
+
+            out[i] += if voice.additive {
+                (mod_val + wave_sample(pc_val, c_env[i], cw)) as f64
             } else {
-                wave_sample(pc[i] + modl[i], c_env[i], cw) as f64
-            }
-        })
-        .collect()
+                wave_sample(pc_val + mod_val, c_env[i], cw) as f64
+            };
+        }
+        return;
+    }
+
+    let mut acc_m = 0i64;
+    let mut pm = Vec::with_capacity(n);
+    let mut modl = Vec::with_capacity(n);
+    for (i, &env) in m_env.iter().enumerate().take(n) {
+        let fm = fnum + if m.vib { vib_at(i, rng) } else { 0 };
+        acc_m += (((fm << block) >> 1) * MULT[m.mult]) >> 1;
+        let p = acc_m >> 9;
+        pm.push(p);
+        modl.push(wave_sample(p, env, mw));
+    }
+    let shift = 9 - voice.feedback;
+    let mut next = vec![0i64; n];
+    for _ in 0..6 {
+        for i in 0..n {
+            let prev = if i >= 1 { modl[i - 1] } else { 0 };
+            let prev2 = if i >= 2 { modl[i - 2] } else { 0 };
+            next[i] = wave_sample(pm[i] + ((prev + prev2) >> shift), m_env[i], mw);
+        }
+        std::mem::swap(&mut modl, &mut next);
+    }
+    for i in 0..n {
+        let fc = fnum + if c.vib { vib_at(i, rng) } else { 0 };
+        acc_c += (((fc << block) >> 1) * MULT[c.mult]) >> 1;
+        let pc_val = acc_c >> 9;
+        out[i] += if voice.additive {
+            (modl[i] + wave_sample(pc_val, c_env[i], cw)) as f64
+        } else {
+            wave_sample(pc_val + modl[i], c_env[i], cw) as f64
+        };
+    }
 }
 
 /// The OPL2's DAC: a ten-bit mantissa and a three-bit exponent.
 pub fn ym3014(y: &[f32]) -> Vec<f32> {
-    let full = f32c(32767.0);
-    y.iter()
-        .map(|v| {
-            let s = (v.clamp(-1.0, 1.0) * full).round_ties_even();
-            let mag = s.abs();
-            let ilog = (mag.max(1.0) as u32).ilog2() as f32;
-            let e = (ilog - 8.0).clamp(0.0, 7.0);
-            let step = 2.0f32.powf(e);
-            (s / step).round_ties_even() * step / full
-        })
-        .collect()
-}
-
-fn highpass(y: &[f64], hz: f64, sr: f64) -> Vec<f64> {
-    if y.len() < 32 {
-        return y.to_vec();
-    }
-    let n = util::pow2_ceil(y.len() + 8192);
-    let f = np::rfftfreq(n, 1.0 / sr);
-    let mut spec = np::rfft(y, n);
-    let one = C64::new(1.0, 0.0);
-    for (s, fr) in spec.iter_mut().zip(f.iter()) {
-        let a = C64::new(0.0, fr * (1.0 / hz));
-        *s = cdiv(*s * a, one + a);
-    }
-    let mut out = np::irfft(&spec, n);
-    out.truncate(y.len());
+    let mut out = y.to_vec();
+    ym3014_in_place(&mut out);
     out
 }
 
-/// *instrument* playing *midi_note* held for *dur* seconds, as the chip would.
-pub fn render_note(
+fn ym3014_in_place(y: &mut [f32]) {
+    let full = f32c(32767.0);
+    for v in y.iter_mut() {
+        let s = (v.clamp(-1.0, 1.0) * full).round_ties_even();
+        let mag = s.abs();
+        let ilog = (mag.max(1.0) as u32).ilog2() as f32;
+        let e = (ilog - 8.0).clamp(0.0, 7.0);
+        let step = 2.0f32.powf(e);
+        *v = (s / step).round_ties_even() * step / full;
+    }
+}
+
+fn highpass_in_place(y: &mut [f64], hz: f64, sr: f64) {
+    if y.len() < 32 {
+        return;
+    }
+    let n = util::pow2_ceil(y.len() + 8192);
+    let mut fft = np::FftScratch::new(n);
+    let spec_len = fft.spec_len();
+    let mut spec = vec![C64::new(0.0, 0.0); spec_len];
+    fft.rfft(y, &mut spec);
+    let df = 1.0 / (n as f64 * (1.0 / sr));
+    let one = C64::new(1.0, 0.0);
+    for (k, (dst, s)) in fft.spec_buf.iter_mut().zip(spec.iter()).enumerate() {
+        let fr = k as f64 * df;
+        let a = C64::new(0.0, fr * (1.0 / hz));
+        *dst = cdiv(*s * a, one + a);
+    }
+    let mut out = vec![0.0f64; n];
+    fft.irfft_from_buf(&mut out);
+    y.copy_from_slice(&out[..y.len()]);
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum InstKey {
+    Bank(usize),
+    Custom(Instrument),
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct OplCacheKey {
+    inst: InstKey,
+    midi_bits: u64,
+    n_key: usize,
+    n: usize,
+    level_units_bits: u64,
+    sr: u32,
+    opl3: bool,
+}
+
+struct OplNoteCache {
+    entries: HashMap<OplCacheKey, (u64, Arc<Vec<f32>>)>,
+    bytes: usize,
+    tick: u64,
+}
+
+impl OplNoteCache {
+    const BUDGET: usize = 16 * 1024 * 1024;
+    const MAX_ENTRIES: usize = 512;
+    const MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+
+    fn new() -> Self {
+        Self { entries: HashMap::new(), bytes: 0, tick: 0 }
+    }
+
+    fn get(&mut self, key: &OplCacheKey) -> Option<Arc<Vec<f32>>> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick += 1;
+        entry.0 = self.tick;
+        Some(Arc::clone(&entry.1))
+    }
+
+    fn insert(&mut self, key: OplCacheKey, val: Arc<Vec<f32>>) {
+        let size = val.len() * std::mem::size_of::<f32>();
+        if size == 0 || size > Self::MAX_ENTRY_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes -= old.1.len() * std::mem::size_of::<f32>();
+        }
+        while !self.entries.is_empty() && (self.bytes + size > Self::BUDGET || self.entries.len() >= Self::MAX_ENTRIES)
+        {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (t, _))| *t)
+                .map(|(k, _)| k.clone())
+                .unwrap();
+            if let Some((_, old)) = self.entries.remove(&oldest) {
+                self.bytes -= old.len() * std::mem::size_of::<f32>();
+            }
+        }
+        self.tick += 1;
+        self.bytes += size;
+        self.entries.insert(key, (self.tick, val));
+    }
+}
+
+fn note_cache() -> &'static Mutex<OplNoteCache> {
+    static CACHE: OnceLock<Mutex<OplNoteCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(OplNoteCache::new()))
+}
+
+/// Clear the process-wide OPL rendered note cache.
+pub fn clear_note_cache() {
+    if let Ok(mut c) = note_cache().lock() {
+        c.entries.clear();
+        c.bytes = 0;
+        c.tick = 0;
+    }
+}
+
+fn inst_key(instrument: &Instrument) -> InstKey {
+    let b = bank();
+    let base = b.as_ptr() as usize;
+    let ptr = (instrument as *const Instrument) as usize;
+    let stride = std::mem::size_of::<Instrument>();
+    if ptr >= base && ptr < base + std::mem::size_of_val(b) && (ptr - base).is_multiple_of(stride) {
+        InstKey::Bank((ptr - base) / stride)
+    } else {
+        InstKey::Custom(instrument.clone())
+    }
+}
+
+fn render_note_uncached(
     instrument: &Instrument,
     midi_note: f64,
-    dur: f64,
+    n_key: usize,
+    n: usize,
     sr: u32,
-    level: f64,
+    level_units: f64,
     opl3: bool,
-    tail: f64,
 ) -> Vec<f32> {
-    let n_key = (util::py_round(dur * RATE).max(2)) as usize;
-    let n = n_key + (tail * RATE) as usize;
-    let level_units = (-20.0 * level.max(1e-3).log10() / 0.1875).min(511.0);
     let mut out = vec![0.0f64; n];
     for (i, voice) in instrument.voices.iter().enumerate() {
         let mut note = match instrument.fixed_note {
@@ -436,24 +555,70 @@ pub fn render_note(
         if i == 1 {
             note += ((instrument.fine_tune as f64 / 2.0) - 64.0) / 32.0;
         }
-        for (o, s) in out.iter_mut().zip(render_voice(voice, note, n, n_key, level_units, opl3)) {
-            *o += s;
-        }
+        render_voice_into(voice, note, n, n_key, level_units, opl3, &mut out);
     }
     let nv = instrument.voices.len() as f64;
-    let y: Vec<f64> = out.iter().map(|v| v / 4084.0 / nv).collect();
-    let y = highpass(&y, 20.0, RATE);
-    let y = util::lowpass8_f64(&y, 0.45 * sr as f64, RATE, FftLen::Plus(4096));
+    for v in &mut out {
+        *v = *v / 4084.0 / nv;
+    }
+    highpass_in_place(&mut out, 20.0, RATE);
+    let y = util::lowpass8_f64(&out, 0.45 * sr as f64, RATE, FftLen::Plus(4096));
     let m = (util::py_round(n as f64 * sr as f64 / RATE).max(2)) as usize;
-    let pos: Vec<f64> = (0..m).map(|i| i as f64 * RATE / sr as f64).collect();
-    let mut y: Vec<f32> = np::interp_arange(&pos, &y).iter().map(|v| *v as f32).collect();
+    let step = RATE / sr as f64;
+    let mut y: Vec<f32> = (0..m).map(|i| np::interp_arange_at(i as f64 * step, &y) as f32).collect();
     if !opl3 {
-        y = ym3014(&y);
+        ym3014_in_place(&mut y);
     }
     let edge = m.min((0.003 * sr as f64) as usize);
     util::fade_tail_f32(&mut y, edge);
     let g = f32c(0.9);
-    y.iter().map(|v| *v * g).collect()
+    for v in &mut y {
+        *v *= g;
+    }
+    y
+}
+
+/// *instrument* playing *midi_note* held for *dur* seconds, as the chip would.
+pub fn render_note(
+    instrument: &Instrument,
+    midi_note: f64,
+    dur: f64,
+    sr: u32,
+    level: f64,
+    opl3: bool,
+    tail: f64,
+) -> Vec<f32> {
+    let n_key = (util::py_round(dur * RATE).max(2)) as usize;
+    let n = n_key + (tail * RATE) as usize;
+    let level_units = (-20.0 * level.max(1e-3).log10() / 0.1875).min(511.0);
+    if !midi_note.is_finite() || !dur.is_finite() || !level.is_finite() || !tail.is_finite() {
+        return render_note_uncached(instrument, midi_note, n_key, n, sr, level_units, opl3);
+    }
+    let midi_bits = if instrument.fixed_note.is_some() || midi_note == 0.0 {
+        0
+    } else {
+        midi_note.to_bits()
+    };
+    let level_units_bits = if level_units == 0.0 { 0 } else { level_units.to_bits() };
+    let key = OplCacheKey {
+        inst: inst_key(instrument),
+        midi_bits,
+        n_key,
+        n,
+        level_units_bits,
+        sr,
+        opl3,
+    };
+    if let Ok(mut c) = note_cache().lock() {
+        if let Some(hit) = c.get(&key) {
+            return (*hit).clone();
+        }
+    }
+    let rendered = render_note_uncached(instrument, midi_note, n_key, n, sr, level_units, opl3);
+    if let Ok(mut c) = note_cache().lock() {
+        c.insert(key, Arc::new(rendered.clone()));
+    }
+    rendered
 }
 
 /// The Sound Blaster's DAC, where a game's speech went.
@@ -466,4 +631,50 @@ pub fn pcm(y: &[f32], sr: u32, sixteen: bool) -> Vec<f32> {
     let held = util::hold_samples(y, step);
     let bits = f32c(if sixteen { 32768.0 } else { 128.0 });
     held.iter().map(|h| (*h * bits).round_ties_even() / bits).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn note_cache_is_bit_identical_across_modes_and_drums() {
+        for opl3 in [false, true] {
+            for prog in [0u8, 16, 48] {
+                let inst = instrument_for(Some(prog), None);
+                let n_key = (util::py_round(0.0625 * RATE).max(2)) as usize;
+                let n = n_key + (0.25 * RATE) as usize;
+                let level_units = (-20.0 * 0.7f64.max(1e-3).log10() / 0.1875).min(511.0);
+                let uncached = render_note_uncached(inst, 60.0, n_key, n, 44100, level_units, opl3);
+                let first = render_note(inst, 60.0, 0.0625, 44100, 0.7, opl3, 0.25);
+                let second = render_note(inst, 60.0, 0.0625, 44100, 0.7, opl3, 0.25);
+                assert_eq!(to_bits(&first), to_bits(&uncached));
+                assert_eq!(to_bits(&second), to_bits(&uncached));
+            }
+            let drum = instrument_for(None, Some(36));
+            let d1 = render_note(drum, 60.0, 0.1, 44100, 0.8, opl3, 0.25);
+            let d2 = render_note(drum, 72.0, 0.1, 44100, 0.8, opl3, 0.25);
+            assert_eq!(to_bits(&d1), to_bits(&d2), "fixed_note drum ignores midi pitch");
+        }
+    }
+
+    #[test]
+    fn custom_instrument_cache_distinguishes_values() {
+        let mut custom_a = instrument_for(Some(0), None).clone();
+        let mut custom_b = custom_a.clone();
+        custom_a.fine_tune = 10;
+        custom_b.fine_tune = 90;
+        if custom_a.voices.len() > 1 {
+            let a = render_note(&custom_a, 60.0, 0.05, 44100, 0.9, true, 0.1);
+            let b = render_note(&custom_b, 60.0, 0.05, 44100, 0.9, true, 0.1);
+            assert_ne!(to_bits(&a), to_bits(&b));
+        }
+        let a1 = render_note(&custom_a, 60.0, 0.05, 44100, 0.9, true, 0.1);
+        let a2 = render_note(&custom_a, 60.0, 0.05, 44100, 0.9, true, 0.1);
+        assert_eq!(to_bits(&a1), to_bits(&a2));
+    }
 }

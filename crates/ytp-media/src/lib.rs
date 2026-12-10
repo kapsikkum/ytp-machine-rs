@@ -170,15 +170,17 @@ impl FfmpegRenderer {
     #[allow(clippy::too_many_arguments)]
     fn encode_chunk(
         &self,
-        job: &RenderJob,
         segments: &[Segment],
+        options: &GenerationOptions,
+        captions: bool,
+        audio: &AudioCache,
         out: &Path,
         final_tail: bool,
         quick: Option<&Quick>,
         progress: ProgressFn,
         stage: (&str, usize, usize),
     ) -> Result<(), RenderError> {
-        let plan = plan_chunk(segments, final_tail, job.captions, job.options, &self.tools, job.audio);
+        let plan = plan_chunk(segments, final_tail, captions, options, &self.tools, audio);
         let script = PathBuf::from(format!("{}.filter.txt", out.display()));
         std::fs::write(&script, &plan.graph)
             .map_err(|e| RenderError::Failed(format!("cannot write the filter graph: {e}")))?;
@@ -265,18 +267,7 @@ impl FfmpegRenderer {
             )));
         }
         self.tools.version().map_err(RenderError::Unavailable)?;
-        let job = RenderJob {
-            segments,
-            options,
-            captions,
-            out,
-            audio,
-            max_height: 0,
-            encoder: None,
-            finish: false,
-            cancel: None,
-        };
-        self.encode_chunk(&job, segments, out, true, Some(quick), progress, ("encoding", 0, 1))
+        self.encode_chunk(segments, options, captions, audio, out, true, Some(quick), progress, ("encoding", 0, 1))
     }
 
     fn build_video(&self, job: &RenderJob, progress: ProgressFn) -> Result<(), RenderError> {
@@ -303,7 +294,17 @@ impl FfmpegRenderer {
 
         if chunks.len() == 1 {
             say("encoding", 0, 1)?;
-            self.encode_chunk(job, chunks[0], &master, true, None, progress, ("encoding", 0, 1))?;
+            self.encode_chunk(
+                chunks[0],
+                job.options,
+                job.captions,
+                job.audio,
+                &master,
+                true,
+                None,
+                progress,
+                ("encoding", 0, 1),
+            )?;
             say("encoding", 1, 1)?;
             return self.finish_output(job, &master, progress);
         }
@@ -312,19 +313,81 @@ impl FfmpegRenderer {
             .map(|ci| PathBuf::from(format!("{}.part{ci}.mp4", master.display())))
             .collect();
         let list = PathBuf::from(format!("{}.concat.txt", master.display()));
+        let options = job.options;
+        let captions = job.captions;
+        let audio = job.audio;
         let result = (|| -> Result<(), RenderError> {
-            for (ci, chunk) in chunks.iter().enumerate() {
-                say("encoding", ci, chunks.len())?;
-                self.encode_chunk(
-                    job,
-                    chunk,
-                    &parts[ci],
-                    ci == chunks.len() - 1,
-                    None,
-                    progress,
-                    ("encoding", ci, chunks.len()),
-                )?;
+            say("encoding", 0, chunks.len())?;
+            let workers = std::thread::available_parallelism()
+                .map_or(2, |n| n.get())
+                .clamp(1, 4)
+                .min(chunks.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let done = std::sync::atomic::AtomicUsize::new(0);
+            let active = std::sync::atomic::AtomicUsize::new(workers);
+            let cancelled = AtomicBool::new(false);
+            let results: std::sync::Mutex<Vec<Option<Result<(), RenderError>>>> =
+                std::sync::Mutex::new((0..chunks.len()).map(|_| None).collect());
+
+            struct ActiveGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+            impl Drop for ActiveGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Release);
+                }
             }
+
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        let _guard = ActiveGuard(&active);
+                        loop {
+                            if cancelled.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let ci = next.fetch_add(1, Ordering::Relaxed);
+                            if ci >= chunks.len() {
+                                return;
+                            }
+                            let keep = |_: &str, _: usize, _: usize| -> bool {
+                                !cancelled.load(Ordering::Relaxed)
+                            };
+                            let res = self.encode_chunk(
+                                chunks[ci],
+                                options,
+                                captions,
+                                audio,
+                                &parts[ci],
+                                ci == chunks.len() - 1,
+                                None,
+                                &keep,
+                                ("encoding", ci, chunks.len()),
+                            );
+                            if res.is_err() {
+                                cancelled.store(true, Ordering::Relaxed);
+                            }
+                            results.lock().unwrap()[ci] = Some(res);
+                            done.fetch_add(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+
+                while active.load(Ordering::Acquire) > 0 {
+                    let d = done.load(Ordering::Relaxed);
+                    if job.cancel.is_some_and(|c| c()) || !progress("encoding", d, chunks.len()) {
+                        cancelled.store(true, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            });
+
+            for r in results.into_inner().unwrap() {
+                match r {
+                    Some(Ok(())) => {}
+                    Some(Err(e)) => return Err(e),
+                    None => return Err(RenderError::Cancelled),
+                }
+            }
+            say("encoding", chunks.len(), chunks.len())?;
             say("joining", chunks.len(), chunks.len())?;
             let text: String = parts
                 .iter()

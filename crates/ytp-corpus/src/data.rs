@@ -72,15 +72,31 @@ pub const TONE_FEATURES: [&str; 7] = [
     "brightness",
 ];
 
+#[inline]
+fn has_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
 /// `p`, a stored path, made absolute against the corpus directory `base`.
 /// `None` when it leads outside it (a bundle is untrusted input).
 pub fn resolve_in(base: &Path, p: &str) -> Option<PathBuf> {
     let rel = p.replace('\\', "/");
+    if has_drive_prefix(&rel) {
+        return None;
+    }
     let mut out = base.to_path_buf();
     let depth0 = out.components().count();
     for c in Path::new(&rel).components() {
         match c {
-            Component::Normal(s) => out.push(s),
+            Component::Normal(s) => {
+                if out.components().count() == depth0
+                    && s.to_str().is_some_and(has_drive_prefix)
+                {
+                    return None;
+                }
+                out.push(s);
+            }
             Component::CurDir => {}
             Component::ParentDir => {
                 if out.components().count() <= depth0 {
@@ -101,6 +117,25 @@ pub fn resolve_in(base: &Path, p: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+pub(crate) async fn apply_read_pragmas(conn: &mut SqliteConnection) {
+    for sql in [
+        "PRAGMA mmap_size = 268435456",
+        "PRAGMA cache_size = -65536",
+        "PRAGMA temp_store = MEMORY",
+    ] {
+        let _ = sqlx::query(sql).execute(&mut *conn).await;
+    }
+}
+
+async fn table_count(conn: &mut SqliteConnection, table: &str) -> usize {
+    let sql = format!("SELECT count(*) FROM {table}");
+    sqlx::query_scalar::<_, i64>(&sql)
+        .fetch_one(&mut *conn)
+        .await
+        .ok()
+        .map_or(0, |n| n.max(0) as usize)
+}
+
 async fn clip_rows(
     conn: &mut SqliteConnection,
     table: &str,
@@ -108,6 +143,7 @@ async fn clip_rows(
     has_phones: bool,
     ordered: bool,
 ) -> Vec<ClipRow> {
+    let expected = table_count(conn, table).await;
     let sql = format!(
         "SELECT id, source_id, word, start_time, end_time, source_file, {}, {} FROM {table}{}",
         if has_edited { "COALESCE(edited, 0)" } else { "0" },
@@ -117,20 +153,29 @@ async fn clip_rows(
     let Ok(rows) = sqlx::query(&sql).fetch_all(&mut *conn).await else {
         return Vec::new();
     };
-    rows.iter()
-        .filter_map(|r| {
-            Some(ClipRow {
-                id: r.try_get(0).ok()?,
-                source_id: r.try_get(1).ok()?,
-                word: r.try_get(2).ok()?,
-                start_time: r.try_get(3).ok()?,
-                end_time: r.try_get(4).ok()?,
-                source_file: r.try_get(5).ok()?,
+    let mut out = Vec::with_capacity(rows.len().max(expected));
+    for r in &rows {
+        if let (Ok(id), Ok(source_id), Ok(word), Ok(start_time), Ok(end_time), Ok(source_file)) = (
+            r.try_get(0),
+            r.try_get(1),
+            r.try_get(2),
+            r.try_get(3),
+            r.try_get(4),
+            r.try_get(5),
+        ) {
+            out.push(ClipRow {
+                id,
+                source_id,
+                word,
+                start_time,
+                end_time,
+                source_file,
                 edited: r.try_get::<i64, _>(6).unwrap_or(0) != 0,
                 phones: r.try_get::<Option<String>, _>(7).ok().flatten(),
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    out
 }
 
 pub(crate) async fn columns(conn: &mut SqliteConnection, table: &str) -> Vec<String> {
@@ -186,6 +231,7 @@ fn read_text(path: &Path) -> Option<String> {
 }
 
 async fn read_all(conn: &mut SqliteConnection, name: &str, dir: PathBuf) -> CorpusData {
+    apply_read_pragmas(conn).await;
     let wc = columns(conn, "word_clips").await;
     let clips = clip_rows(
         conn,
@@ -197,70 +243,94 @@ async fn read_all(conn: &mut SqliteConnection, name: &str, dir: PathBuf) -> Corp
     .await;
     let noises = clip_rows(conn, "noise_clips", false, false, false).await;
 
-    let ratings = sqlx::query("SELECT word, clip_id, score FROM splice_ratings")
+    let rating_rows = sqlx::query("SELECT word, clip_id, score FROM splice_ratings")
         .fetch_all(&mut *conn)
         .await
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|r| Some((r.try_get(0).ok()?, r.try_get(1).ok()?, r.try_get(2).ok()?)))
-        .collect();
-    let boundary_reports = sqlx::query(
+        .unwrap_or_default();
+    let mut ratings = Vec::with_capacity(rating_rows.len());
+    for r in &rating_rows {
+        if let (Ok(w), Ok(c), Ok(s)) = (r.try_get(0), r.try_get(1), r.try_get(2)) {
+            ratings.push((w, c, s));
+        }
+    }
+
+    let report_rows = sqlx::query(
         "SELECT clip_id, SUM(count) AS n FROM boundary_reports GROUP BY clip_id",
     )
     .fetch_all(&mut *conn)
     .await
-    .unwrap_or_default()
-    .iter()
-    .filter_map(|r| Some((r.try_get(0).ok()?, r.try_get(1).ok()?)))
-    .collect();
-    let titles = sqlx::query("SELECT id, title FROM sources")
+    .unwrap_or_default();
+    let mut boundary_reports = Vec::with_capacity(report_rows.len());
+    for r in &report_rows {
+        if let (Ok(c), Ok(n)) = (r.try_get(0), r.try_get(1)) {
+            boundary_reports.push((c, n));
+        }
+    }
+
+    let title_rows = sqlx::query("SELECT id, title FROM sources")
         .fetch_all(&mut *conn)
         .await
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|r| Some((r.try_get::<i64, _>(0).ok()?, r.try_get::<String, _>(1).ok()?)))
-        .collect();
-    let settings = sqlx::query("SELECT key, value FROM settings")
+        .unwrap_or_default();
+    let mut titles = HashMap::with_capacity(title_rows.len());
+    for r in &title_rows {
+        if let (Ok(id), Ok(title)) = (r.try_get::<i64, _>(0), r.try_get::<String, _>(1)) {
+            titles.insert(id, title);
+        }
+    }
+
+    let setting_rows = sqlx::query("SELECT key, value FROM settings")
         .fetch_all(&mut *conn)
         .await
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|r| Some((r.try_get::<String, _>(0).ok()?, r.try_get::<String, _>(1).ok()?)))
-        .collect();
-    let tone = sqlx::query(&format!(
+        .unwrap_or_default();
+    let mut settings = HashMap::with_capacity(setting_rows.len());
+    for r in &setting_rows {
+        if let (Ok(k), Ok(v)) = (r.try_get::<String, _>(0), r.try_get::<String, _>(1)) {
+            settings.insert(k, v);
+        }
+    }
+
+    let tone_rows = sqlx::query(&format!(
         "SELECT clip_id, {}, category FROM clip_tone",
         TONE_FEATURES.join(", ")
     ))
     .fetch_all(&mut *conn)
     .await
-    .unwrap_or_default()
-    .iter()
-    .filter_map(|r| {
+    .unwrap_or_default();
+    let mut tone = Vec::with_capacity(tone_rows.len());
+    for r in &tone_rows {
+        let Ok(clip_id) = r.try_get(0) else { continue };
         let mut features = [None; 7];
         for (i, f) in features.iter_mut().enumerate() {
             *f = r.try_get::<Option<f64>, _>(i + 1).ok().flatten();
         }
-        Some(ToneRow {
-            clip_id: r.try_get(0).ok()?,
+        tone.push(ToneRow {
+            clip_id,
             features,
             category: r.try_get::<Option<i64>, _>(8).ok().flatten(),
-        })
-    })
-    .collect();
-    let alignments = sqlx::query("SELECT clip_id, alignment FROM clip_alignments")
+        });
+    }
+
+    let align_rows = sqlx::query("SELECT clip_id, alignment FROM clip_alignments")
         .fetch_all(&mut *conn)
         .await
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|r| Some((r.try_get::<i64, _>(0).ok()?, r.try_get::<String, _>(1).ok()?)))
-        .collect();
-    let recipes = sqlx::query("SELECT word, recipe FROM splice_recipes")
+        .unwrap_or_default();
+    let mut alignments = HashMap::with_capacity(align_rows.len());
+    for r in &align_rows {
+        if let (Ok(id), Ok(al)) = (r.try_get::<i64, _>(0), r.try_get::<String, _>(1)) {
+            alignments.insert(id, al);
+        }
+    }
+
+    let recipe_rows = sqlx::query("SELECT word, recipe FROM splice_recipes")
         .fetch_all(&mut *conn)
         .await
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|r| Some((r.try_get::<String, _>(0).ok()?, r.try_get::<String, _>(1).ok()?)))
-        .collect();
+        .unwrap_or_default();
+    let mut recipes = Vec::with_capacity(recipe_rows.len());
+    for r in &recipe_rows {
+        if let (Ok(w), Ok(rec)) = (r.try_get::<String, _>(0), r.try_get::<String, _>(1)) {
+            recipes.push((w, rec));
+        }
+    }
 
     CorpusData {
         name: name.to_string(),
@@ -294,5 +364,8 @@ mod tests {
         assert_eq!(resolve_in(&base, "a/../../x.mp4"), None);
         assert_eq!(resolve_in(&base, "/etc/passwd"), None);
         assert_eq!(resolve_in(&base, "C:/Windows/x.mp4"), None);
+        assert_eq!(resolve_in(&base, "C:\\Windows\\x.mp4"), None);
+        assert_eq!(resolve_in(&base, "c:foo.mp4"), None);
+        assert_eq!(resolve_in(&base, "./C:/Windows/x.mp4"), None);
     }
 }

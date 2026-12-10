@@ -6,12 +6,12 @@
 //! the sentence renderer already found where "one ffmpeg input per clip"
 //! ends: out of file handles well before a single verse.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use crate::decode::Frames;
@@ -60,28 +60,49 @@ pub fn tile_state(takes: &[Frames], hits: &[Hit], starts: &[f64], t: f64, flash:
     TileState { take, frame, flip: h.flip, brightness: brightness(since, h.dur, flash, dim) }
 }
 
-/// Brighten or dim an image by `k`, staying in uint8.
-fn scaled(v: u8, k: f64) -> u8 {
-    if (k - 1.0).abs() < 0.001 {
-        v
-    } else if k <= 1.0 {
-        (v as f64 * k) as u8
-    } else {
-        (v as f32 * k as f32).min(255.0) as u8
-    }
+#[inline]
+fn brightness_q8(k: f64) -> u32 {
+    (k.max(0.0) * 256.0).round() as u32
 }
 
 /// Draw `state` into the canvas rectangle `cell`.
 fn draw_tile(canvas: &mut [u8], cw: usize, cell: (usize, usize, usize, usize), takes: &[Frames], state: &TileState) {
     let (x0, y0, w, h) = cell;
     let img = takes[state.take].frame(state.frame);
+    let scale_q8 = brightness_q8(state.brightness);
+    let row_bytes = w * 3;
     for row in 0..h {
-        let src = &img[row * w * 3..(row + 1) * w * 3];
-        let dst = &mut canvas[((y0 + row) * cw + x0) * 3..][..w * 3];
-        for x in 0..w {
-            let sx = if state.flip { w - 1 - x } else { x };
-            for c in 0..3 {
-                dst[x * 3 + c] = scaled(src[sx * 3 + c], state.brightness);
+        let src = &img[row * row_bytes..(row + 1) * row_bytes];
+        let dst = &mut canvas[((y0 + row) * cw + x0) * 3..][..row_bytes];
+        if !state.flip {
+            if scale_q8 == 256 {
+                dst.copy_from_slice(src);
+            } else if scale_q8 < 256 {
+                let q = scale_q8 as u16;
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = ((s as u16 * q) >> 8) as u8;
+                }
+            } else {
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = ((s as u32 * scale_q8) >> 8).min(255) as u8;
+                }
+            }
+        } else if scale_q8 == 256 {
+            for (d, s) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<3>().0.iter().rev()) {
+                *d = *s;
+            }
+        } else if scale_q8 < 256 {
+            let q = scale_q8 as u16;
+            for (d, s) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<3>().0.iter().rev()) {
+                d[0] = ((s[0] as u16 * q) >> 8) as u8;
+                d[1] = ((s[1] as u16 * q) >> 8) as u8;
+                d[2] = ((s[2] as u16 * q) >> 8) as u8;
+            }
+        } else {
+            for (d, s) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<3>().0.iter().rev()) {
+                d[0] = ((s[0] as u32 * scale_q8) >> 8).min(255) as u8;
+                d[1] = ((s[1] as u32 * scale_q8) >> 8).min(255) as u8;
+                d[2] = ((s[2] as u32 * scale_q8) >> 8).min(255) as u8;
             }
         }
     }
@@ -278,57 +299,176 @@ fn render_frames(
         }
         s
     });
-    let mut stdin = child.stdin.take();
-
-    let mut canvas = vec![0u8; cw * ch * 3];
-    let mut drawn: HashMap<usize, TileState> = HashMap::new();
-    let mut last_frame: Option<Vec<u8>> = None;
+    let stdin = child.stdin.take().expect("piped stdin");
     let mut result: Result<()> = Ok(());
-    let (flash, dim) = (prep.opts.flash, prep.opts.dim);
-    'frames: for f in 0..prep.n_frames {
-        if f % 25 == 0 && !progress("frames", f, prep.n_frames) {
-            result = Err(Error::Cancelled);
-            break;
+    if !progress("frames", 0, prep.n_frames) {
+        drop(stdin);
+        result = Err(Error::Cancelled);
+    } else {
+        let n_frames = prep.n_frames;
+        let frame_bytes = cw * ch * 3;
+        let batch_len = if frame_bytes > 2_000_000 { 4 } else { 8 };
+        let num_batches = n_frames.div_ceil(batch_len);
+        let workers = threads().min(4).min(num_batches.max(1));
+        let max_in_flight = (workers * 2).max(2);
+        let pool_cap = max_in_flight * batch_len;
+        let (flash, dim) = (prep.opts.flash, prep.opts.dim);
+
+        struct Queue {
+            next_batch: usize,
+            active_batches: usize,
+            ready: BTreeMap<usize, Vec<Arc<Vec<u8>>>>,
         }
-        let t = prep.t_from + f as f64 / FPS as f64;
-        let mut moved = !prep.chip_parts.is_empty();
-        for (i, tile) in prep.tiles.iter().enumerate() {
-            let (x0, y0, tw, th) = tile.cell;
-            let hits = mixed.hits.get(&tile.id).unwrap_or(&empty);
-            let starts = &starts_of[tile.id.as_str()];
-            if prep.chip_parts.contains(&tile.id) {
-                // A pixel of black between tiles, so the traces do not run together.
-                let (w, h) = (tw.saturating_sub(1).max(1), th.saturating_sub(1).max(1));
-                let Some(trace) = mixed.traces.get(&tile.id) else { continue };
-                let tr = &trace[f * w * 2..(f + 1) * w * 2];
-                let img = scope_tile(tr, hits, starts, t, w, h, flash, dim, screen_name);
-                for row in 0..h {
-                    canvas[((y0 + row) * cw + x0) * 3..][..w * 3].copy_from_slice(&img[row * w * 3..(row + 1) * w * 3]);
+        let queue = Mutex::new(Queue {
+            next_batch: 0,
+            active_batches: 0,
+            ready: BTreeMap::new(),
+        });
+        let cv = Condvar::new();
+        let stop = AtomicBool::new(false);
+        let cancelled = AtomicBool::new(false);
+        let frames_done = AtomicUsize::new(0);
+        let pool: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut stdin = stdin;
+                for want in 0..num_batches {
+                    let batch = {
+                        let mut q = queue.lock().unwrap();
+                        loop {
+                            if let Some(b) = q.ready.remove(&want) {
+                                break Some(b);
+                            }
+                            if stop.load(Ordering::Relaxed) {
+                                break None;
+                            }
+                            q = cv.wait(q).unwrap();
+                        }
+                    };
+                    let Some(batch) = batch else {
+                        break;
+                    };
+                    for frame in batch {
+                        if stdin.write_all(&frame).is_err() {
+                            stop.store(true, Ordering::Relaxed);
+                            cv.notify_all();
+                            break;
+                        }
+                        if let Ok(buf) = Arc::try_unwrap(frame) {
+                            let mut p = pool.lock().unwrap();
+                            if p.len() < pool_cap {
+                                p.push(buf);
+                            }
+                        }
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut q = queue.lock().unwrap();
+                    q.active_batches = q.active_batches.saturating_sub(1);
+                    cv.notify_all();
                 }
-                continue;
+            });
+
+            for _ in 0..workers {
+                s.spawn(|| {
+                    let mut canvas = vec![0u8; frame_bytes];
+                    let mut drawn: Vec<Option<TileState>> = vec![None; prep.tiles.len()];
+                    let mut prev_out: Option<Arc<Vec<u8>>> = None;
+
+                    loop {
+                        let b = {
+                            let mut q = queue.lock().unwrap();
+                            while q.active_batches >= max_in_flight && !stop.load(Ordering::Relaxed) {
+                                q = cv.wait(q).unwrap();
+                            }
+                            if stop.load(Ordering::Relaxed) || q.next_batch >= num_batches {
+                                break;
+                            }
+                            let b = q.next_batch;
+                            q.next_batch += 1;
+                            q.active_batches += 1;
+                            b
+                        };
+                        let f0 = b * batch_len;
+                        let f1 = (f0 + batch_len).min(n_frames);
+                        let mut batch_out = Vec::with_capacity(f1 - f0);
+
+                        for f in f0..f1 {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let t = prep.t_from + f as f64 / FPS as f64;
+                            let mut moved = !prep.chip_parts.is_empty();
+                            for (i, tile) in prep.tiles.iter().enumerate() {
+                                let (x0, y0, tw, th) = tile.cell;
+                                let hits = mixed.hits.get(&tile.id).unwrap_or(&empty);
+                                let starts = &starts_of[tile.id.as_str()];
+                                if prep.chip_parts.contains(&tile.id) {
+                                    // A pixel of black between tiles, so the traces do not run together.
+                                    let (w, h) = (tw.saturating_sub(1).max(1), th.saturating_sub(1).max(1));
+                                    let Some(trace) = mixed.traces.get(&tile.id) else { continue };
+                                    let tr = &trace[f * w * 2..(f + 1) * w * 2];
+                                    let img = scope_tile(tr, hits, starts, t, w, h, flash, dim, screen_name);
+                                    for row in 0..h {
+                                        canvas[((y0 + row) * cw + x0) * 3..][..w * 3]
+                                            .copy_from_slice(&img[row * w * 3..(row + 1) * w * 3]);
+                                    }
+                                    continue;
+                                }
+                                let Some(takes) = frames_of.get(&tile.id) else { continue };
+                                let state = tile_state(takes, hits, starts, t, flash, dim);
+                                if drawn[i] == Some(state) {
+                                    continue; // the canvas already shows it
+                                }
+                                drawn[i] = Some(state);
+                                moved = true;
+                                draw_tile(&mut canvas, cw, tile.cell, takes, &state);
+                            }
+
+                            let frame_arc = match (!moved, &prev_out) {
+                                (true, Some(prev)) => Arc::clone(prev),
+                                _ => {
+                                    let mut buf = pool.lock().unwrap().pop().unwrap_or_default();
+                                    if retro {
+                                        screen::apply_into(&canvas, cw, ch, screen_name, &mut buf);
+                                    } else {
+                                        buf.resize(frame_bytes, 0);
+                                        buf.copy_from_slice(&canvas);
+                                    }
+                                    let arc = Arc::new(buf);
+                                    prev_out = Some(Arc::clone(&arc));
+                                    arc
+                                }
+                            };
+                            batch_out.push(frame_arc);
+
+                            let done = frames_done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if done.is_multiple_of(25) && !progress("frames", done.min(n_frames), n_frames) {
+                                cancelled.store(true, Ordering::Relaxed);
+                                stop.store(true, Ordering::Relaxed);
+                                cv.notify_all();
+                                break;
+                            }
+                        }
+
+                        if stop.load(Ordering::Relaxed) {
+                            cv.notify_all();
+                            break;
+                        }
+                        let mut q = queue.lock().unwrap();
+                        q.ready.insert(b, batch_out);
+                        cv.notify_all();
+                    }
+                });
             }
-            let Some(takes) = frames_of.get(&tile.id) else { continue };
-            let state = tile_state(takes, hits, starts, t, flash, dim);
-            if drawn.get(&i) == Some(&state) {
-                continue; // the canvas already shows it
-            }
-            drawn.insert(i, state);
-            moved = true;
-            draw_tile(&mut canvas, cw, tile.cell, takes, &state);
-        }
-        let write = if retro {
-            if moved || last_frame.is_none() {
-                last_frame = Some(screen::apply(&canvas, cw, ch, screen_name));
-            }
-            stdin.as_mut().unwrap().write_all(last_frame.as_ref().unwrap())
-        } else {
-            stdin.as_mut().unwrap().write_all(&canvas)
-        };
-        if write.is_err() {
-            break 'frames;
+        });
+
+        if cancelled.load(Ordering::Relaxed) {
+            result = Err(Error::Cancelled);
         }
     }
-    drop(stdin);
 
     if result.is_ok() {
         // Wait for the encoder, watching for a cancel.
@@ -432,5 +572,29 @@ fn finish_encode(
             let _ = std::fs::remove_file(out);
             msg(format!("the final encode failed: {e}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixed_point_brightness_and_flip_draw_correctly() {
+        let takes = vec![Frames {
+            n: 1,
+            w: 2,
+            h: 1,
+            data: vec![100, 200, 240, 10, 20, 30],
+        }];
+        let mut canvas = vec![0u8; 2 * 3];
+        draw_tile(&mut canvas, 2, (0, 0, 2, 1), &takes, &TileState { take: 0, frame: 0, flip: false, brightness: 1.0 });
+        assert_eq!(canvas, vec![100, 200, 240, 10, 20, 30]);
+
+        draw_tile(&mut canvas, 2, (0, 0, 2, 1), &takes, &TileState { take: 0, frame: 0, flip: true, brightness: 0.5 });
+        assert_eq!(canvas, vec![5, 10, 15, 50, 100, 120]);
+
+        draw_tile(&mut canvas, 2, (0, 0, 2, 1), &takes, &TileState { take: 0, frame: 0, flip: false, brightness: 1.25 });
+        assert_eq!(canvas, vec![125, 250, 255, 12, 25, 37]);
     }
 }

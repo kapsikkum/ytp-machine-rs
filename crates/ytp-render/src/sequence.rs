@@ -286,6 +286,7 @@ fn layered<'a>(
     env: &Env,
     items: &[VItem<'a>],
     spans: &[((f64, f64), Vec<usize>)],
+    window: Option<(f64, f64)>,
     frame: (u32, u32),
     captions: bool,
     made: &mut Made,
@@ -310,6 +311,11 @@ fn layered<'a>(
             let (a, b) = (w[0], w[1]);
             if b - a <= FRAME / 2.0 {
                 continue;
+            }
+            if let Some((w0, w1)) = window {
+                if b <= w0 + 1e-6 || a >= w1 - 1e-6 {
+                    continue;
+                }
             }
             // The stretch itself is played by the composite.
             if spans.iter().any(|((x, y), set)| set.contains(&k) && a >= *x - 1e-9 && b <= *y + 1e-9) {
@@ -583,14 +589,21 @@ pub fn plan(env: &Env, project: &Project, window: Option<(f64, f64)>) -> Result<
 
     // Overlaps across tracks become composites; clips are cut around them.
     let frame = (project.width, project.height);
-    let spans = spans_of(&items);
+    let mut spans = spans_of(&items);
+    if window.is_some() {
+        for ((a, b), _) in &mut spans {
+            *a = (*a).max(w0);
+            *b = (*b).min(w1);
+        }
+        spans.retain(|((a, b), _)| *b - *a > 1e-6);
+    }
     // Composites made below are the plan's own files: the render reads them
     // after `plan` returns, so nothing but the plan may remove them.
     let mut made = Made::default();
     let mut pieces: Vec<Piece> = if spans.is_empty() {
         items.into_iter().map(|it| Piece { start: it.start, dur: it.dur, seg: it.seg, clip: Some(it.clip), own: false }).collect()
     } else {
-        layered(env, &items, &spans, frame, project.captions, &mut made)?
+        layered(env, &items, &spans, window, frame, project.captions, &mut made)?
     };
     pieces.sort_by(|a, b| a.start.total_cmp(&b.start));
 

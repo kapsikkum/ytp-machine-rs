@@ -176,6 +176,7 @@ pub(crate) fn run_ticked(
     })
 }
 
+#[allow(unused_variables)]
 fn prepare(cmd: &mut Command) {
     #[cfg(windows)]
     {

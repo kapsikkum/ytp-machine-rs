@@ -12,8 +12,13 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::io;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use serde_json::{json, Value};
+
+use crate::cmudict::FnvBuildHasher;
 use crate::phonemes::{self, is_vowel, Phones};
 
 const CONSONANTS: [&str; 24] = [
@@ -34,6 +39,8 @@ pub enum Origin {
     Voice,
 }
 
+type MemoMap = HashMap<String, Option<Arc<Phones>>, FnvBuildHasher>;
+
 #[derive(Debug, Default)]
 pub struct UserDict {
     /// word -> phonemes, or `None` for `=skip` (deliberately unpronounceable).
@@ -42,7 +49,27 @@ pub struct UserDict {
     entries: HashMap<String, (Origin, String)>,
     /// `(origin, word, value)` for rows nothing could be made of.
     pub rejected: Vec<(Origin, String, String)>,
-    pub(crate) memo: Mutex<HashMap<String, Option<Phones>>>,
+    pub(crate) memo: Mutex<MemoMap>,
+}
+
+/// Result of [`try_pronunciation`] for `/pronunciations/{word}`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TryPronunciation {
+    pub word: String,
+    pub phones: Option<Phones>,
+    pub stored: String,
+    pub guessed: bool,
+}
+
+impl TryPronunciation {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "word": self.word,
+            "phones": self.phones,
+            "stored": self.stored,
+            "guessed": self.guessed,
+        })
+    }
 }
 
 enum Parsed {
@@ -57,29 +84,44 @@ fn parse_value(value: &str, known: &HashMap<String, Option<Phones>>) -> Parsed {
     if value.is_empty() {
         return Parsed::Unresolved;
     }
-    match value.to_lowercase().as_str() {
-        "=skip" | "=none" | "-" => return Parsed::Skip,
-        "=letters" => return Parsed::Letters,
-        _ => {}
+    if value.eq_ignore_ascii_case("=skip")
+        || value.eq_ignore_ascii_case("=none")
+        || value == "-"
+    {
+        return Parsed::Skip;
+    }
+    if value.eq_ignore_ascii_case("=letters") {
+        return Parsed::Letters;
     }
     let spaced = value.replace(',', " ");
     let tokens: Vec<&str> = spaced.split_whitespace().collect();
-    if !tokens.is_empty() && tokens.iter().all(|t| is_arpabet(&t.to_uppercase())) {
-        return Parsed::Phones(tokens.iter().map(|t| t.to_uppercase()).collect());
+    if !tokens.is_empty() && tokens.iter().all(|t| is_arpabet(&t.to_ascii_uppercase())) {
+        return Parsed::Phones(tokens.iter().map(|t| t.to_ascii_uppercase()).collect());
     }
     let mut out: Phones = Vec::new();
+    let mut clean = String::new();
     for token in tokens {
-        let clean: String = token
-            .to_lowercase()
-            .chars()
-            .filter(|c| c.is_ascii_lowercase() || *c == '\'')
-            .collect();
+        clean.clear();
+        if token.is_ascii() {
+            for &b in token.as_bytes() {
+                let lc = b.to_ascii_lowercase();
+                if lc.is_ascii_lowercase() || lc == b'\'' {
+                    clean.push(lc as char);
+                }
+            }
+        } else {
+            for c in token.to_lowercase().chars() {
+                if c.is_ascii_lowercase() || c == '\'' {
+                    clean.push(c);
+                }
+            }
+        }
         if clean.is_empty() {
             continue;
         }
         // A lone consonant means its sound, not its name.
-        if clean.chars().count() == 1 && !"aeiou".contains(&clean) {
-            out.push(clean.to_uppercase());
+        if clean.len() == 1 && !"aeiou".contains(clean.as_str()) {
+            out.push(clean.to_ascii_uppercase());
             continue;
         }
         match phonemes::direct_with(&clean, known) {
@@ -151,11 +193,20 @@ fn csv_rows(text: &str) -> Vec<Vec<String>> {
 }
 
 fn dict_word(cell: &str) -> String {
-    cell.trim()
-        .to_lowercase()
-        .chars()
-        .filter(|&c| crate::is_word_char(c) || c == '\'')
-        .collect()
+    let trimmed = cell.trim();
+    if trimmed.is_ascii() {
+        trimmed
+            .bytes()
+            .filter(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'\'')
+            .map(|b| b.to_ascii_lowercase() as char)
+            .collect()
+    } else {
+        trimmed
+            .to_lowercase()
+            .chars()
+            .filter(|&c| crate::is_word_char(c) || c == '\'')
+            .collect()
+    }
 }
 
 impl UserDict {
@@ -213,6 +264,174 @@ impl UserDict {
     pub fn entry(&self, word: &str) -> Option<(Origin, &str)> {
         self.entries.get(word).map(|(o, v)| (*o, v.as_str()))
     }
+
+    /// All winning override entries.
+    pub fn iter_entries(&self) -> impl Iterator<Item = (&str, Origin, &str)> {
+        self.entries.iter().map(|(w, (o, v))| (w.as_str(), *o, v.as_str()))
+    }
+}
+
+/// Preview what `value` would make `word` sound like, without writing any file.
+///
+/// Mirrors `try_pronunciation` in `app/phonemes.py`: accepts ARPAbet, known
+/// sound-alike words, `=letters`, or `=skip`; unknown words are guessed from
+/// spelling and returned as explicit ARPAbet in `stored` with `guessed = true`.
+pub fn try_pronunciation(word: &str, value: &str) -> Result<TryPronunciation, String> {
+    let clean_word = dict_word(word);
+    if clean_word.is_empty() {
+        return Err("need a word".to_string());
+    }
+    let active_dict = active();
+    let empty = HashMap::new();
+    let known = active_dict.as_ref().map(|d| &d.words).unwrap_or(&empty);
+    match parse_value(value, known) {
+        Parsed::Letters => Ok(TryPronunciation {
+            phones: phonemes::letters_to_phones(&clean_word),
+            word: clean_word,
+            stored: value.trim().to_string(),
+            guessed: false,
+        }),
+        Parsed::Skip => Ok(TryPronunciation {
+            word: clean_word,
+            phones: None,
+            stored: value.trim().to_string(),
+            guessed: false,
+        }),
+        Parsed::Phones(p) => Ok(TryPronunciation {
+            word: clean_word,
+            phones: Some(p),
+            stored: value.trim().to_string(),
+            guessed: false,
+        }),
+        Parsed::Unresolved => {
+            let mut out: Phones = Vec::new();
+            for token in value.replace(',', " ").split_whitespace() {
+                let clean: String = token
+                    .to_lowercase()
+                    .chars()
+                    .filter(|c| c.is_ascii_lowercase() || *c == '\'')
+                    .collect();
+                if clean.is_empty() {
+                    continue;
+                }
+                if clean.len() == 1 && !"aeiou".contains(clean.as_str()) {
+                    out.push(clean.to_ascii_uppercase());
+                    continue;
+                }
+                let got = phonemes::word_to_phonemes(&clean)
+                    .or_else(|| phonemes::guess_phonemes(&clean));
+                let Some(got) = got.filter(|g| !g.is_empty()) else {
+                    return Err(format!(
+                        "could not make any sense of {token:?}: try spelling it the way it sounds, or ARPAbet (M IH K N AH G)"
+                    ));
+                };
+                out.extend(got);
+            }
+            if out.is_empty() {
+                return Err("nothing to say: write how the word sounds".to_string());
+            }
+            let stored = out.join(" ");
+            Ok(TryPronunciation {
+                word: clean_word,
+                phones: Some(out),
+                stored,
+                guessed: true,
+            })
+        }
+    }
+}
+
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn update_csv_file(path: &Path, word: &str, value: Option<&str>) -> io::Result<()> {
+    let word = dict_word(word);
+    if word.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "word must not be empty",
+        ));
+    }
+    let line = match value {
+        Some(v) => {
+            let norm: String = v
+                .replace(',', " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if norm.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "pronunciation value must not be empty",
+                ));
+            }
+            Some(format!("{word},{norm}"))
+        }
+        None => None,
+    };
+
+    let _guard = WRITE_LOCK.lock().unwrap();
+    if line.is_none() && !path.exists() {
+        return Ok(());
+    }
+    let mut lines: Vec<String> = Vec::new();
+    if path.exists() {
+        let raw = std::fs::read_to_string(path)?;
+        let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        lines = raw.lines().map(str::to_string).collect();
+    }
+
+    let mut out = Vec::with_capacity(lines.len() + 1);
+    let mut placed = false;
+    for raw in lines {
+        let parsed = csv_rows(&raw);
+        let row = parsed.first().map(Vec::as_slice).unwrap_or(&[]);
+        let matches = row
+            .first()
+            .is_some_and(|first| !first.trim_start().starts_with('#') && dict_word(first) == word);
+        if matches {
+            if let Some(ref l) = line {
+                if !placed {
+                    out.push(l.clone());
+                    placed = true;
+                }
+            }
+            continue;
+        }
+        out.push(raw);
+    }
+    if let Some(l) = line {
+        if !placed {
+            out.push(l);
+        }
+    }
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut tmp_os = path.as_os_str().to_os_string();
+    tmp_os.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_os);
+    let mut content = out.join("\n");
+    if !content.is_empty() || !out.is_empty() {
+        content.push('\n');
+    }
+    std::fs::write(&tmp, content.as_bytes())?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Write or update `word`'s entry in `path` (`pronunciations.csv`), preserving
+/// comments and every other row verbatim.
+pub fn write_entry(path: &Path, word: &str, value: &str) -> io::Result<()> {
+    update_csv_file(path, word, Some(value))
+}
+
+/// Remove `word`'s entry from `path` (`pronunciations.csv`), preserving
+/// comments and every other row verbatim.
+pub fn delete_entry(path: &Path, word: &str) -> io::Result<()> {
+    update_csv_file(path, word, None)
 }
 
 thread_local! {
@@ -285,5 +504,46 @@ mod tests {
         assert_eq!(d.get("tomato"), Some(&p(&["T", "AH", "M", "AA", "T", "OW"])));
         assert_eq!(d.entry("tomato").unwrap().0, Origin::Voice);
         assert_eq!(d.entry("only").unwrap().0, Origin::All);
+    }
+
+    #[test]
+    fn write_delete_and_try_pronunciation_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "ytp-text-userdict-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("pronunciations.csv");
+        std::fs::write(&csv, "# header\nnug,N AH G\n").unwrap();
+
+        write_entry(&csv, "Wii", "wee").unwrap();
+        write_entry(&csv, "NUG", "N  AA   G").unwrap();
+        let body = std::fs::read_to_string(&csv).unwrap();
+        assert_eq!(body, "# header\nnug,N AA G\nwii,wee\n");
+
+        delete_entry(&csv, "nug").unwrap();
+        let body2 = std::fs::read_to_string(&csv).unwrap();
+        assert_eq!(body2, "# header\nwii,wee\n");
+
+        let exact = try_pronunciation("wii", "wee").unwrap();
+        assert!(!exact.guessed);
+        assert_eq!(exact.phones, p(&["W", "IY"]));
+
+        let guessed = try_pronunciation("blorptastic", "blorptastic").unwrap();
+        assert!(guessed.guessed);
+        assert!(!guessed.stored.is_empty());
+        assert!(guessed.phones.is_some());
+
+        let skip = try_pronunciation("hevexum", "=skip").unwrap();
+        assert_eq!(skip.phones, None);
+        assert!(!skip.guessed);
+
+        assert!(try_pronunciation("!!!", "wee").is_err());
+        assert!(try_pronunciation("foo", "   ").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 ytp-core = { workspace = true, features = ["sqlx"] }
+ytp-text = { path = "../ytp-text" }
 rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

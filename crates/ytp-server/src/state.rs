@@ -1,6 +1,10 @@
+use std::collections::{HashMap, VecDeque};
 use std::ops::Deref;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, Mutex};
 use ytp_auth::{secret, AuthStore, LoginLimiter};
 use ytp_core::{Event, Result};
@@ -11,6 +15,74 @@ use ytp_media::{ClipCache, FfmpegRenderer, Renderer};
 use crate::jobs::Jobs;
 use crate::throttle::Throttle;
 use crate::Config;
+
+/// Runtime-adjustable admin settings (`GET|PATCH /api/admin/settings`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeSettings {
+    pub encoder: String,
+    pub encode_workers: usize,
+    pub clip_cache_mb: u64,
+}
+
+/// Bounded in-memory LRU cache for decoded mono 16 kHz waveform PCM slices,
+/// keyed by `(corpus, source_id, mtime_secs, start_ms, duration_ms)`.
+pub struct WaveformCache {
+    inner: std::sync::Mutex<WaveformCacheInner>,
+    max_entries: usize,
+}
+
+struct WaveformCacheInner {
+    map: HashMap<WaveformKey, Arc<Vec<f32>>>,
+    order: VecDeque<WaveformKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WaveformKey {
+    pub corpus: String,
+    pub source_id: i64,
+    pub mtime_secs: u64,
+    pub start_ms: u64,
+    pub duration_ms: u64,
+}
+
+impl WaveformCache {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(WaveformCacheInner {
+                map: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub fn get(&self, key: &WaveformKey) -> Option<Arc<Vec<f32>>> {
+        let mut g = self.inner.lock().unwrap();
+        let val = g.map.get(key)?.clone();
+        g.order.retain(|k| k != key);
+        g.order.push_back(key.clone());
+        Some(val)
+    }
+
+    pub fn insert(&self, key: WaveformKey, samples: Arc<Vec<f32>>) {
+        let mut g = self.inner.lock().unwrap();
+        if g.map.contains_key(&key) {
+            g.order.retain(|k| k != &key);
+        } else if g.map.len() >= self.max_entries {
+            if let Some(old) = g.order.pop_front() {
+                g.map.remove(&old);
+            }
+        }
+        g.order.push_back(key.clone());
+        g.map.insert(key, samples);
+    }
+
+    pub fn clear(&self) {
+        let mut g = self.inner.lock().unwrap();
+        g.map.clear();
+        g.order.clear();
+    }
+}
 
 pub struct Inner {
     pub config: Config,
@@ -27,10 +99,18 @@ pub struct Inner {
     pub renderer: Arc<dyn Renderer>,
     /// Shared encode core: presets, hardware encoders, the final encode.
     pub encoder: Arc<ytp_encode::Encoder>,
+    /// Uploaded media assets with in-memory sidecar cache.
+    pub media: crate::media::Service,
+    /// Bounded LRU cache for waveform/spectrogram audio slices.
+    pub waveforms: WaveformCache,
+    /// Runtime-adjustable admin settings.
+    pub runtime_settings: RwLock<RuntimeSettings>,
     /// The MIDI library and what YTPMV renders are made from.
     pub ytpmv: crate::ytpmv::Service,
     /// Timeline projects: plans, project renders, previews and their caches.
     pub projects: crate::projects::Service,
+    /// Native pure-Rust Qwen3-TTS synthesis engine.
+    pub synth: Arc<ytp_synth::SynthEngine>,
     /// What the chat bots report (empty until `bots::start` runs).
     pub bots: crate::bots::BotRegistry,
 }
@@ -75,8 +155,15 @@ impl AppState {
         };
         let (events, _) = broadcast::channel(256);
         let jobs = Jobs::new(&config.data_dir, config.job_workers, events.clone());
+        let media = crate::media::Service::new(&config.data_dir);
         let projects = crate::projects::Service::new(&config.data_dir, ffmpeg.clone(), encoder.clone());
+        let synth = Arc::new(ytp_synth::SynthEngine::new(config.data_dir.clone(), ffmpeg.clone()));
         let ytpmv = crate::ytpmv::Service::new(&config.data_dir, ffmpeg);
+        let runtime_settings = RwLock::new(RuntimeSettings {
+            encoder: "auto".to_string(),
+            encode_workers: config.job_workers.max(1),
+            clip_cache_mb: config.clip_cache_mb,
+        });
         let state = Self(Arc::new(Inner {
             config,
             auth,
@@ -88,8 +175,12 @@ impl AppState {
             jobs,
             renderer,
             encoder,
+            media,
+            waveforms: WaveformCache::new(64),
+            runtime_settings,
             ytpmv,
             projects,
+            synth,
             bots: crate::bots::BotRegistry::default(),
         }));
         crate::jobs::start_workers(&state);
@@ -105,11 +196,46 @@ impl AppState {
         let _ = self.events.send(event);
     }
 
-    /// Housekeeping: expired sessions, stale rate-limit buckets.
+    /// Evict cached pools, waveform slices, media metadata, and clip cache files.
+    pub fn reload_caches(&self) {
+        self.jobs.clear_pools();
+        self.waveforms.clear();
+        self.media.clear_cache();
+        self.synth.clear_prompt_cache();
+        let clip_cache = self.config.data_dir.join("cache").join("clips");
+        if clip_cache.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(&clip_cache) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file() {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Sweep expired temp/preview files (>24h) and old job outputs (>7d).
+    pub fn sweep_old_files(&self) {
+        let now = SystemTime::now();
+        let day = Duration::from_secs(24 * 3600);
+        let week = Duration::from_secs(7 * 24 * 3600);
+
+        for dir in [
+            self.config.data_dir.join("cache").join("previews"),
+            self.config.data_dir.join("tmp"),
+            self.config.data_dir.join("previews"),
+        ] {
+            sweep_dir_older_than(&dir, now, day);
+        }
+        sweep_dir_older_than(&self.config.data_dir.join("output"), now, week);
+    }
+
+    /// Housekeeping: expired sessions, stale rate-limit buckets, old outputs/previews.
     pub fn spawn_maintenance(&self) {
         let st = self.clone();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
+            let mut tick = tokio::time::interval(Duration::from_secs(600));
             loop {
                 tick.tick().await;
                 if let Err(e) = st.auth.purge_expired().await {
@@ -117,7 +243,30 @@ impl AppState {
                 }
                 st.limiter.prune();
                 st.throttle.prune();
+                let st2 = st.clone();
+                let _ = tokio::task::spawn_blocking(move || st2.sweep_old_files()).await;
             }
         });
+    }
+}
+
+fn sweep_dir_older_than(dir: &Path, now: SystemTime, max_age: Duration) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age > max_age) {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }

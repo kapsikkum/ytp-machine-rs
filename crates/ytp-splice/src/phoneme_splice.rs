@@ -15,17 +15,12 @@ use ytp_text::{guess_phonemes, is_vowel, word_to_phonemes};
 use crate::align::{cut_end_after_phonemes, cut_start_before_phonemes};
 use crate::audio::{rms_windows, snap_to_zero_crossing, AudioCache, SR};
 use crate::model::{Segment, Unit};
-use crate::pool::Pool;
+use crate::pool::{is_function_word, PhoneIndex, PhoneOccurrence, Pool};
 use crate::prosody::ToneCtx;
 use crate::recipe::{self, Group};
 use crate::rng::PyRandom;
 use crate::select::pick_clip;
 
-const FUNCTION_WORDS: &[&str] = &[
-    "a", "an", "the", "to", "of", "and", "is", "it", "in", "on", "or", "as", "at", "but", "for",
-    "so", "if", "by", "be", "he", "we", "do", "my", "me", "you", "your", "his", "her", "i", "am",
-    "are", "was", "that", "this", "with", "they", "them", "then", "than",
-];
 const SIMILAR_GROUPS: &[&[&str]] = &[
     &["IY", "IH"], &["IH", "EH"], &["EY", "EH"], &["EH", "AE"], &["AE", "AA"],
     &["AA", "AO"], &["AO", "OW"], &["OW", "UH"], &["UH", "UW"], &["AH", "ER"],
@@ -69,25 +64,9 @@ fn near(phone: &str) -> &'static [&'static str] {
     t.get(phone).map_or(&[], |v| v.as_slice())
 }
 
-fn affricate_half(p: &str) -> Option<&'static str> {
-    match p {
-        "CH" | "JH" => Some("SH"),
-        _ => None,
-    }
-}
-
 type Penalty = HashMap<i64, i64>;
 
-/// A source word and where a phoneme sits in it.
-#[derive(Clone)]
-struct Entry<'a> {
-    word: &'a str,
-    phones: Arc<Vec<String>>,
-    clips: &'a [usize],
-    pos: usize,
-}
-
-type Index<'a> = HashMap<String, Vec<Entry<'a>>>;
+type Index = HashMap<String, Vec<PhoneOccurrence>>;
 
 #[derive(Clone, Debug)]
 enum Flag {
@@ -266,7 +245,7 @@ fn chosen_from_recipe(
             // That clip, those times, but only while the clip is still what it
             // was: the right word, and the times inside it.
             for e in index.get(&group[0]).into_iter().flatten() {
-                if e.word != first || e.phones.get(e.pos..e.pos + group.len()) != Some(group.as_slice()) {
+                if e.word != *first || e.phones.get(e.pos..e.pos + group.len()) != Some(group.as_slice()) {
                     continue;
                 }
                 let found = e.clips.iter().copied().find(|&c| cx.pool.clips[c].id == Some(cut.clip_id));
@@ -276,7 +255,7 @@ fn chosen_from_recipe(
                         unit = Some(Chosen {
                             tstart: t,
                             matched: group.len(),
-                            word: e.word.to_string(),
+                            word: e.word.clone(),
                             clip,
                             pos: e.pos,
                             total: e.phones.len(),
@@ -323,11 +302,11 @@ fn chosen_from_recipe(
                 }
                 for e in index.get(&group[0]).into_iter().flatten() {
                     if e.word == name && e.phones[e.pos..].starts_with(group) {
-                        let clip = cx.best_clip(rng, e.clips, e.word, penalty);
+                        let clip = cx.best_clip(rng, &e.clips, &e.word, penalty);
                         unit = Some(Chosen {
                             tstart: t,
                             matched: group.len(),
-                            word: e.word.to_string(),
+                            word: e.word.clone(),
                             clip,
                             pos: e.pos,
                             total: e.phones.len(),
@@ -342,7 +321,7 @@ fn chosen_from_recipe(
             }
         }
         if unit.is_none() {
-            let mut cands: Vec<(usize, &Entry)> = Vec::new();
+            let mut cands: Vec<(usize, &PhoneOccurrence)> = Vec::new();
             for e in index.get(&group[0]).into_iter().flatten() {
                 if e.phones[e.pos..].starts_with(group) {
                     let ncuts = usize::from(e.pos > 0)
@@ -355,11 +334,11 @@ fn chosen_from_recipe(
             }
             cands.sort_by_key(|c| c.0);
             let e = cands[0].1;
-            let clip = cx.best_clip(rng, e.clips, e.word, penalty);
+            let clip = cx.best_clip(rng, &e.clips, &e.word, penalty);
             unit = Some(Chosen {
                 tstart: t,
                 matched: group.len(),
-                word: e.word.to_string(),
+                word: e.word.clone(),
                 clip,
                 pos: e.pos,
                 total: e.phones.len(),
@@ -392,25 +371,9 @@ pub fn find_phoneme_splice(
     let target: Vec<String> = raw.iter().map(|p| equiv(p).to_string()).collect();
     let n = target.len();
 
-    let mut index: Index = HashMap::new();
-    let mut half_index: Index = HashMap::new();
-    for (word, clips) in &cx.pool.by_word {
-        let Some(raw) = word_to_phonemes(&word.to_lowercase()) else { continue };
-        let cphones: Arc<Vec<String>> =
-            Arc::new(raw.iter().map(|p| equiv(p).to_string()).collect());
-        for pos in 0..cphones.len() {
-            let e = Entry {
-                word,
-                phones: cphones.clone(),
-                clips,
-                pos,
-            };
-            if let Some(half) = affricate_half(&cphones[pos]) {
-                half_index.entry(half.to_string()).or_default().push(e.clone());
-            }
-            index.entry(cphones[pos].clone()).or_default().push(e);
-        }
-    }
+    let pindex: Arc<PhoneIndex> = cx.pool.phone_index();
+    let index = &pindex.by_phone;
+    let half_index = &pindex.half_index;
 
     // A recipe saved for this corpus wins over the built-in one.
     let key = target_word.to_lowercase();
@@ -419,8 +382,8 @@ pub fn find_phoneme_splice(
     if let Some(recipe) = saved.cloned().or_else(builtin) {
         let flat: Vec<&String> = recipe.iter().flat_map(|g| g.phones.iter()).collect();
         if flat.len() == target.len() && flat.iter().zip(&target).all(|(a, b)| *a == b) {
-            if let Some(chosen) = chosen_from_recipe(cx, rng, &recipe, &index, penalty) {
-                return realise(cx, rng, &chosen, &target, &index, penalty, max_units);
+            if let Some(chosen) = chosen_from_recipe(cx, rng, &recipe, index, penalty) {
+                return realise(cx, rng, &chosen, &target, index, penalty, max_units);
             }
         }
     }
@@ -439,7 +402,7 @@ pub fn find_phoneme_splice(
             continue;
         }
         let first = &target[i];
-        let mut candidates: Vec<&Entry> = index.get(first).into_iter().flatten().collect();
+        let mut candidates: Vec<&PhoneOccurrence> = index.get(first).into_iter().flatten().collect();
         if mode != "strict" {
             for alt in near(first) {
                 candidates.extend(index.get(*alt).into_iter().flatten());
@@ -470,7 +433,7 @@ pub fn find_phoneme_splice(
                 cost += 0.12;
             }
             cost -= 0.04 * e.clips.len().min(10) as f64 / 10.0;
-            if FUNCTION_WORDS.iter().any(|f| f.eq_ignore_ascii_case(e.word))
+            if is_function_word(&e.word)
                 && e.phones[e.pos..e.pos + matched].iter().any(|p| is_vowel(p))
             {
                 cost += 0.60;
@@ -481,7 +444,7 @@ pub fn find_phoneme_splice(
             if front_cut && is_vowel(&e.phones[e.pos - 1]) {
                 cost += 0.25;
             }
-            let clip = cx.best_clip(rng, e.clips, e.word, penalty);
+            let clip = cx.best_clip(rng, &e.clips, &e.word, penalty);
             if !penalty.is_empty() {
                 cost += 0.7 * cx.pool.clips[clip].id.map_or(0, |id| penalty.get(&id).copied().unwrap_or(0)) as f64;
             }
@@ -492,7 +455,7 @@ pub fn find_phoneme_splice(
                     Chosen {
                         tstart: i,
                         matched,
-                        word: e.word.to_string(),
+                        word: e.word.clone(),
                         clip,
                         pos: e.pos,
                         total: e.phones.len(),
@@ -505,7 +468,7 @@ pub fn find_phoneme_splice(
 
         if mode != "strict" {
             for e in half_index.get(first).into_iter().flatten() {
-                let clip = cx.best_clip(rng, e.clips, e.word, penalty);
+                let clip = cx.best_clip(rng, &e.clips, &e.word, penalty);
                 let mut cost = dp[i] + 1.0 + HALF_COST;
                 if !penalty.is_empty() {
                     cost += 0.7 * cx.pool.clips[clip].id.map_or(0, |id| penalty.get(&id).copied().unwrap_or(0)) as f64;
@@ -516,7 +479,7 @@ pub fn find_phoneme_splice(
                         Chosen {
                             tstart: i,
                             matched: 1,
-                            word: e.word.to_string(),
+                            word: e.word.clone(),
                             clip,
                             pos: e.pos,
                             total: e.phones.len(),
@@ -558,7 +521,7 @@ pub fn find_phoneme_splice(
     if chosen.is_empty() {
         return None;
     }
-    let mut segs = realise(cx, rng, &chosen, &target, &index, penalty, max_units)?;
+    let mut segs = realise(cx, rng, &chosen, &target, index, penalty, max_units)?;
     if approximate {
         for s in &mut segs {
             s.approx = true;
@@ -637,7 +600,7 @@ fn realise(
         for e in index.get(&sub[0]).into_iter().flatten() {
             if e.phones[e.pos..].starts_with(sub) {
                 let ncuts = usize::from(e.pos > 0) + usize::from(e.pos + sub.len() < e.phones.len());
-                res.push((ncuts, e.word, e.clips, e.pos, e.phones.len()));
+                res.push((ncuts, e.word.as_str(), e.clips.as_slice(), e.pos, e.phones.len()));
             }
         }
         res.sort_by_key(|r| r.0);

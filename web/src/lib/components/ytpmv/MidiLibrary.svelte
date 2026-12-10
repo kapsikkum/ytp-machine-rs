@@ -8,6 +8,7 @@
     loading = false,
     error = '',
     opening = null,
+    currentMidiId = null,
     onopen,
     onrename,
     ondelete
@@ -16,6 +17,7 @@
     loading?: boolean;
     error?: string;
     opening?: string | null;
+    currentMidiId?: string | null;
     onopen: (id: string) => void;
     onrename: (id: string, title: string) => void | Promise<void>;
     ondelete: (id: string) => void | Promise<void>;
@@ -52,7 +54,10 @@
 </script>
 
 <section class="card wbcard">
-  <h2>Your MIDI files <span class="count">{entries.length} file{entries.length === 1 ? '' : 's'}</span></h2>
+  <h2>
+    Your MIDI files
+    <span class="count">{shown.length}{search.trim() ? ` of ${entries.length}` : ''} file{entries.length === 1 ? '' : 's'}</span>
+  </h2>
   <div class="lib-tools">
     <input type="search" bind:value={search} placeholder="search titles, keys, instruments…" aria-label="Search MIDI library" />
     <select bind:value={sort} title="Order by" aria-label="Sort MIDI library">
@@ -72,7 +77,7 @@
   {/if}
   <div class="lib-list">
     {#each shown as e (e.midi_id)}
-      <div class="item" class:opening={opening === e.midi_id}>
+      <div class="item" class:opening={opening === e.midi_id} class:on={currentMidiId === e.midi_id}>
         <div class="main">
           {#if editing === e.midi_id}
             <input
@@ -80,21 +85,29 @@
               bind:value={draft}
               maxlength="80"
               aria-label="MIDI title"
-              onkeydown={(ev) => { if (ev.key === 'Enter') void save(e.midi_id); if (ev.key === 'Escape') editing = null; }}
+              onkeydown={(ev) => {
+                if (ev.key === 'Enter') void save(e.midi_id);
+                if (ev.key === 'Escape') editing = null;
+              }}
             />
           {:else}
-            <button type="button" class="title" onclick={() => onopen(e.midi_id)}>{e.title || 'Untitled MIDI'}</button>
+            <button type="button" class="title" disabled={opening !== null} onclick={() => onopen(e.midi_id)}>{e.title || 'Untitled MIDI'}</button>
           {/if}
           <div class="meta">
-            {Math.round(e.bpm)} bpm · {e.key} · {e.time_signature} · {clock(e.duration).replace(/\.\d+$/, '')} · {e.parts} part{e.parts === 1 ? '' : 's'}{e.drums ? ` + ${e.drums} drum` : ''} · {e.notes.toLocaleString()} notes · {formatBytes(e.bytes)}
+            {Math.round(e.bpm)} bpm{e.tempo_changes ? ' (changes)' : ''} · {e.key} · {e.time_signature} · {clock(e.duration).replace(/\.\d+$/, '')} · {e.parts} part{e.parts === 1 ? '' : 's'}{e.drums ? ` + ${e.drums} drum${e.drums === 1 ? '' : 's'}` : ''} · {e.notes.toLocaleString()} notes · {formatBytes(e.bytes)}
           </div>
+          {#if e.description}
+            <div class="desc">{e.description}</div>
+          {/if}
         </div>
         <div class="tools">
           {#if editing === e.midi_id}
             <button type="button" onclick={() => save(e.midi_id)}>save</button>
             <button type="button" onclick={() => (editing = null)}>cancel</button>
           {:else}
-            <button type="button" class="primary" disabled={opening !== null} onclick={() => onopen(e.midi_id)}>{opening === e.midi_id ? 'opening…' : 'open'}</button>
+            <button type="button" class="primary" disabled={opening !== null} onclick={() => onopen(e.midi_id)}>
+              {opening === e.midi_id ? 'opening…' : 'open'}
+            </button>
             <button type="button" onclick={() => edit(e)}>rename</button>
             <button type="button" class="danger" onclick={() => ondelete(e.midi_id)}>delete</button>
           {/if}
@@ -114,11 +127,13 @@
   .lib-tools input { flex: 1; min-width: 10rem; }
   .lib-list { display: flex; flex-direction: column; gap: .5rem; max-height: 65vh; min-height: 40px; overflow-y: auto; }
   .item { display: flex; align-items: center; gap: .8rem; flex-wrap: wrap; padding: .6rem .8rem; border: 1px solid var(--line); background: var(--surface); }
+  .item.on { box-shadow: inset 3px 0 var(--yellow); }
   .item.opening { border-color: var(--yellow); }
   .main { flex: 1; min-width: 14rem; }
   .title { border: 0; background: transparent; padding: 0; font-size: .86rem; color: var(--text); text-align: left; }
   .title:hover { color: var(--yellow); background: transparent; }
   .meta { color: var(--muted); font-size: .68rem; margin-top: .2rem; }
+  .desc { color: var(--dim); font-size: .66rem; margin-top: .2rem; line-height: 1.4; }
   .rename { width: 100%; font-size: .85rem; }
   .tools { display: flex; gap: .4rem; }
   .tools button { font-size: .72rem; min-height: 32px; }

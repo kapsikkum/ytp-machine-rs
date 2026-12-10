@@ -5,20 +5,23 @@
 
 use std::path::PathBuf;
 
+use axum::body::{Body, Bytes};
 use axum::extract::multipart::MultipartError;
-use axum::extract::{Multipart, State};
+use axum::extract::{FromRequest, Multipart, OptionalFromRequest, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::io::AsyncWriteExt;
 use ytp_auth::role::ADMIN;
-use ytp_core::Error;
+use ytp_auth::Permission;
+use ytp_core::{Error, JobState};
 
 use crate::auth::{ClientIp, CurrentUser};
-use crate::error::{ApiError, ApiPath, ApiQuery, ApiResult};
-use crate::media::{Asset, Kind, Listed, Meter, Service, MAX_MEDIA_BYTES};
+use crate::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
+use crate::media::{Asset, Kind, Listed, Meter, MAX_MEDIA_BYTES};
 use crate::AppState;
 
 /// Removes the spooled upload however the request ends.
@@ -86,15 +89,14 @@ pub async fn list(
     me: CurrentUser,
     ApiQuery(q): ApiQuery<ListQuery>,
 ) -> ApiResult<Response> {
-    let service = Service::new(&st.config.data_dir);
     let all = matches!(q.all.as_deref(), Some("1" | "true" | "yes" | "on"));
     let assets = if all {
         if !is_admin(&me) {
             return Err(ApiError::forbidden("only an admin can list everyone's media"));
         }
-        service.list_all()
+        st.media.list_all()
     } else {
-        service.list(me.user.id)
+        st.media.list(me.user.id)
     };
     let used_bytes = assets.iter().map(|a| a.bytes).fold(0u64, u64::saturating_add);
     let ids: Vec<String> = assets.iter().map(|a| a.id.clone()).collect();
@@ -135,14 +137,13 @@ pub async fn upload(
     me: CurrentUser,
     mut form: Multipart,
 ) -> ApiResult<Json<Listed>> {
-    let service = Service::new(&st.config.data_dir);
     let quota = me.quota.max_media_bytes;
-    let used = service.owner_bytes(me.user.id);
+    let used = st.media.owner_bytes(me.user.id);
     if quota == 0 || used >= quota {
         return Err(quota_exceeded(used, quota));
     }
 
-    let tmp = TempFile(service.upload_path());
+    let tmp = TempFile(st.media.upload_path());
     let mut filename: Option<String> = None;
     let mut name: Option<String> = None;
 
@@ -180,12 +181,12 @@ pub async fn upload(
 
     // ffprobe runs a subprocess and the file is moved into place: off the
     // async runtime, like a render.
-    let encoder = st.encoder.clone();
+    let st2 = st.clone();
     let owner = me.user.id;
     let spool = tmp.0.clone();
     let (name, filename2) = (name.clone(), filename.clone());
     let outcome = tokio::task::spawn_blocking(move || -> ytp_core::Result<InstallOutcome> {
-        let now_used = service.owner_bytes(owner);
+        let now_used = st2.media.owner_bytes(owner);
         let bytes = std::fs::metadata(&spool).map_or(0, |m| m.len());
         if quota == 0 || now_used.saturating_add(bytes) > quota {
             return Ok(InstallOutcome::QuotaExceeded {
@@ -193,7 +194,7 @@ pub async fn upload(
                 limit: quota,
             });
         }
-        let asset = service.install(owner, &spool, &filename2, name.as_deref(), &encoder)?;
+        let asset = st2.media.install(owner, &spool, &filename2, name.as_deref(), &st2.encoder)?;
         Ok(InstallOutcome::Installed(asset))
     })
     .await
@@ -229,6 +230,154 @@ pub async fn upload(
     }))
 }
 
+impl<S: Send + Sync, T: DeserializeOwned> OptionalFromRequest<S> for ApiJson<T> {
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Option<Self>, Self::Rejection> {
+        let (parts, body) = req.into_parts();
+        let bytes = Bytes::from_request(Request::from_parts(parts.clone(), body), state)
+            .await
+            .map_err(|e| ApiError::bad_request(e.body_text()))?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let req = Request::from_parts(parts, Body::from(bytes));
+        <Self as FromRequest<S>>::from_request(req, state)
+            .await
+            .map(Some)
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct FromJobBody {
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+fn sanitize_job_filename(raw: Option<&str>, job_id: &str, ext: &str) -> (String, Option<String>) {
+    let clean = raw
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+        .collect::<String>()
+        .trim()
+        .trim_start_matches('.')
+        .to_string();
+    if clean.is_empty() {
+        return (format!("{job_id}.{ext}"), None);
+    }
+    let suffix = format!(".{ext}");
+    let filename = if clean.to_lowercase().ends_with(&suffix) {
+        clean.clone()
+    } else {
+        format!("{clean}.{ext}")
+    };
+    (filename, Some(clean))
+}
+
+/// `POST /api/media/from-job/:job_id`: import a finished render job's output
+/// directly into the caller's media library.
+pub async fn from_job(
+    State(st): State<AppState>,
+    ClientIp(ip): ClientIp,
+    me: CurrentUser,
+    ApiPath(job_id): ApiPath<String>,
+    body: Option<ApiJson<FromJobBody>>,
+) -> ApiResult<(StatusCode, Json<Asset>)> {
+    let rec = st.jobs.get(&job_id).ok_or_else(ApiError::not_found)?;
+    if rec.owner != me.user.id && !me.has(Permission::JobsViewAll) {
+        return Err(ApiError::not_found());
+    }
+    if rec.state != JobState::Done {
+        return Err(Error::conflict("the job has no finished output").into());
+    }
+    let src_path = st.jobs.result_path_of(&rec);
+    if !src_path.is_file() {
+        return Err(ApiError::not_found());
+    }
+
+    let src_ext = src_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase)
+        .filter(|e| !e.is_empty())
+        .unwrap_or_else(|| "mp4".to_string());
+    let raw_name = body.and_then(|ApiJson(b)| b.name);
+    let (filename, display_name) = sanitize_job_filename(raw_name.as_deref(), &job_id, &src_ext);
+
+    let src_bytes = tokio::fs::metadata(&src_path).await.map_err(Error::from)?.len();
+    if src_bytes > MAX_MEDIA_BYTES as u64 {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            format!("the file is over the {} MB limit", MAX_MEDIA_BYTES >> 20),
+        ));
+    }
+    let quota = me.quota.max_media_bytes;
+    let used = st.media.owner_bytes(me.user.id);
+    if quota == 0 || used.saturating_add(src_bytes) > quota {
+        return Err(quota_exceeded(used, quota));
+    }
+
+    let st2 = st.clone();
+    let owner = me.user.id;
+    let filename2 = filename.clone();
+    let ffmpeg = st
+        .config
+        .ffmpeg
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let outcome = tokio::task::spawn_blocking(move || -> ytp_core::Result<InstallOutcome> {
+        let now_used = st2.media.owner_bytes(owner);
+        let bytes = std::fs::metadata(&src_path).map_err(Error::from)?.len();
+        if quota == 0 || now_used.saturating_add(bytes) > quota {
+            return Ok(InstallOutcome::QuotaExceeded {
+                used: now_used,
+                limit: quota,
+            });
+        }
+        let asset = st2.media.install_from_path(
+            owner,
+            &src_path,
+            &filename2,
+            display_name.as_deref(),
+            &st2.encoder,
+        )?;
+        if asset.kind != Kind::Audio {
+            let _ = st2.media.ensure_thumbnail(owner, &asset.id, &ffmpeg);
+        }
+        Ok(InstallOutcome::Installed(asset))
+    })
+    .await
+    .map_err(Error::internal)??;
+
+    let asset = match outcome {
+        InstallOutcome::Installed(asset) => asset,
+        InstallOutcome::QuotaExceeded { used, limit } => {
+            return Err(quota_exceeded(used, limit));
+        }
+    };
+
+    st.auth
+        .audit(
+            Some(&me.user.username),
+            "media.install",
+            Some(&asset.id),
+            Some(json!({
+                "job_id": job_id,
+                "file": filename,
+                "name": asset.name,
+                "ext": asset.ext,
+                "kind": asset.kind.as_str(),
+                "bytes": asset.bytes,
+                "duration": asset.duration,
+            })),
+            Some(&ip),
+        )
+        .await;
+    Ok((StatusCode::CREATED, Json(asset)))
+}
+
 /// `DELETE /api/media/:id`: your own asset (admins: anyone's). Unknown or
 /// somebody else's is 404. A file a stored project still mentions is removed
 /// too — like deleting a corpus, which also does not stop at references — and
@@ -239,11 +388,10 @@ pub async fn delete(
     me: CurrentUser,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Response> {
-    let service = Service::new(&st.config.data_dir);
     let found = if is_admin(&me) {
-        service.find_any(&id)
+        st.media.find_any(&id)
     } else {
-        service.get(me.user.id, &id).map(|a| (me.user.id, a))
+        st.media.get(me.user.id, &id).map(|a| (me.user.id, a))
     };
     let Some((owner, _)) = found else {
         return Err(ApiError::not_found());
@@ -251,7 +399,7 @@ pub async fn delete(
     let ids = vec![id.clone()];
     let counts = st.auth.project_asset_counts(&ids).await?;
     let referenced_by = counts.get(&id).copied().unwrap_or(0);
-    let asset = service.delete(owner, &id)?;
+    let asset = st.media.delete(owner, &id)?;
 
     st.auth
         .audit(
@@ -286,11 +434,10 @@ pub async fn thumb(
     if !crate::media::valid_id(&id) {
         return Err(ApiError::not_found());
     }
-    let service = Service::new(&st.config.data_dir);
     let found = if is_admin(&me) {
-        service.find_any(&id)
+        st.media.find_any(&id)
     } else {
-        service.get(me.user.id, &id).map(|a| (me.user.id, a))
+        st.media.get(me.user.id, &id).map(|a| (me.user.id, a))
     };
     let Some((owner, asset)) = found else {
         return Err(ApiError::not_found());
@@ -303,8 +450,9 @@ pub async fn thumb(
         .ffmpeg
         .clone()
         .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let st2 = st.clone();
     let thumb_path =
-        tokio::task::spawn_blocking(move || service.ensure_thumbnail(owner, &id, &ffmpeg))
+        tokio::task::spawn_blocking(move || st2.media.ensure_thumbnail(owner, &id, &ffmpeg))
             .await
             .map_err(Error::internal)??;
     let bytes = tokio::fs::read(&thumb_path).await.map_err(Error::from)?;

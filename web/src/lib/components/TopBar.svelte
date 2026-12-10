@@ -4,7 +4,7 @@
   import { goto } from '$app/navigation';
   import { auth, logout } from '#lib/auth.ts';
   import { NAV, allowed } from '#lib/nav.ts';
-  import WsBadge from './WsBadge.svelte';
+  import VoiceSelect from './VoiceSelect.svelte';
 
   // The existing site's header: brand, page links, a spacer, then the page's
   // own controls (a voice picker, say). The account bits sit at the far right.
@@ -32,7 +32,7 @@
   <div class="spacer"></div>
   {@render children?.()}
   {#if !bare && $auth.user}
-    <WsBadge />
+    <VoiceSelect label="corpus" title="Active corpus" />
     <nav aria-label="Account" class="acct">
       <a class:on={isOn('/account')} href="/account" title="Your account">{$auth.user.username}</a>
       <a href="/login" onclick={(e) => { e.preventDefault(); signOut(); }}>sign out</a>

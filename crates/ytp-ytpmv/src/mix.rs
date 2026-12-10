@@ -158,20 +158,25 @@ fn hit_of(part: &Part, s: &PartSettings) -> Option<String> {
     }
 }
 
-/// Validate the request's parts: every one gets a voice that is installed.
-fn given_parts(req: &Request) -> Result<HashMap<String, Value>> {
+/// Validate a request's parts: every one gets a voice that is installed.
+pub fn validate_parts(
+    parts: &[Value],
+    default_corpus: &str,
+    banks: &Banks,
+    synth: bool,
+) -> Result<HashMap<String, Value>> {
     let mut given = HashMap::new();
-    for p in req.parts {
+    for p in parts {
         let Some(obj) = p.as_object() else { continue };
         let Some(id) = obj.get("id").and_then(Value::as_str) else { continue };
         let mut chosen = obj.clone();
-        if !req.options.synth {
+        if !synth {
             let corpus = match obj.get("corpus") {
-                None | Some(Value::Null) => req.default_corpus.to_string(),
+                None | Some(Value::Null) => default_corpus.to_string(),
                 Some(Value::String(c)) if !c.trim().is_empty() => c.clone(),
                 Some(_) => return msg("Choose an installed corpus for this voice."),
             };
-            if !req.banks.contains_key(&corpus) {
+            if !banks.contains_key(&corpus) {
                 return msg(format!("The corpus '{corpus}' is not installed. Choose another voice."));
             }
             chosen.insert("corpus".into(), Value::String(corpus));
@@ -179,6 +184,11 @@ fn given_parts(req: &Request) -> Result<HashMap<String, Value>> {
         given.insert(id.to_string(), Value::Object(chosen));
     }
     Ok(given)
+}
+
+/// Validate the request's parts: every one gets a voice that is installed.
+fn given_parts(req: &Request) -> Result<HashMap<String, Value>> {
+    validate_parts(req.parts, req.default_corpus, req.banks, req.options.synth)
 }
 
 /// The corpora a request's parts ask for (besides the default).

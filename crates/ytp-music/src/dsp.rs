@@ -12,14 +12,15 @@ use crate::np::{self, C64};
 ///
 /// Like the Python (numba) core, the state is flushed to zero when it decays
 /// below 1e-30 so a dying tail never reaches denormals.
-pub fn biquad_df2(x: &[f64], b: [f64; 3], a: [f64; 3]) -> Vec<f64> {
+pub(crate) fn biquad_df2_into(x: &[f64], b: [f64; 3], a: [f64; 3], y: &mut Vec<f64>) {
+    y.clear();
     if x.is_empty() {
-        return Vec::new();
+        return;
     }
     let a0 = a[0];
     let (b0, b1, b2) = (b[0] / a0, b[1] / a0, b[2] / a0);
     let (a1, a2) = (a[1] / a0, a[2] / a0);
-    let mut y = Vec::with_capacity(x.len());
+    y.reserve(x.len());
     let (mut w1, mut w2) = (0.0f64, 0.0f64);
     for &xi in x {
         let mut w = xi - a1 * w1 - a2 * w2;
@@ -30,6 +31,11 @@ pub fn biquad_df2(x: &[f64], b: [f64; 3], a: [f64; 3]) -> Vec<f64> {
         w2 = w1;
         w1 = w;
     }
+}
+
+pub fn biquad_df2(x: &[f64], b: [f64; 3], a: [f64; 3]) -> Vec<f64> {
+    let mut y = Vec::new();
+    biquad_df2_into(x, b, a, &mut y);
     y
 }
 
@@ -64,6 +70,17 @@ pub fn k_weight_coeffs(sr: f64) -> (([f64; 3], [f64; 3]), ([f64; 3], [f64; 3])) 
     let b2 = [(1.0 + cw) / 2.0, -(1.0 + cw), (1.0 + cw) / 2.0];
     let a2 = [1.0 + alpha, -2.0 * cw, 1.0 - alpha];
     ((b1, a1), (b2, a2))
+}
+
+pub(crate) fn biquad_k_weight_into(x: &[f64], sr: u32, tmp: &mut Vec<f64>, out: &mut Vec<f64>) {
+    if x.len() < 2 {
+        out.clear();
+        out.extend_from_slice(x);
+        return;
+    }
+    let ((b1, a1), (b2, a2)) = k_weight_coeffs(sr as f64);
+    biquad_df2_into(x, b1, a1, tmp);
+    biquad_df2_into(tmp, b2, a2, out);
 }
 
 /// ITU-R BS.1770 K-weighting in the time domain.

@@ -8,7 +8,7 @@
 //! idle.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,10 +20,13 @@ use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::member::{MembershipState, StrippedRoomMemberEvent};
 use matrix_sdk::ruma::events::room::message::{
-    MessageType, OriginalSyncRoomMessageEvent, Relation,
+    MessageType, OriginalSyncRoomMessageEvent, Relation, RoomMessageEventContent,
 };
 use matrix_sdk::ruma::events::room::MediaSource;
-use matrix_sdk::ruma::{OwnedMxcUri, OwnedUserId};
+use matrix_sdk::ruma::events::{
+    AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
+};
+use matrix_sdk::ruma::{EventId, OwnedMxcUri, OwnedUserId};
 use matrix_sdk::{Client, LoopCtrl, Room, SessionMeta};
 use serde_json::json;
 
@@ -95,6 +98,9 @@ pub struct MatrixTransport {
     /// The homeserver's upload cap, read once after login. `None` means the
     /// server did not say, and the historical 50 MB preset is used.
     upload_limit_bytes: Option<u64>,
+    /// Public base URL of the web app for fallback links when uploads fail
+    /// or exceed the server limit.
+    public_url: String,
 }
 
 impl MatrixTransport {
@@ -104,6 +110,237 @@ impl MatrixTransport {
         self.client
             .get_room(&id)
             .ok_or_else(|| BotError::internal(format!("not in room {room}")))
+    }
+
+    fn public_video_link(&self, file: &EncodedFile, job_id: Option<&str>) -> Option<String> {
+        let base = self.public_url.trim_end_matches('/');
+        if base.is_empty() {
+            return None;
+        }
+        let derived;
+        let id = match job_id {
+            Some(id) if !id.is_empty() => id,
+            _ => {
+                let stem = Path::new(&file.filename)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                derived = stem.strip_prefix("ytp-").unwrap_or(stem);
+                if derived.is_empty() {
+                    return None;
+                }
+                derived
+            }
+        };
+        Some(format!("{base}/api/jobs/{id}/result"))
+    }
+
+    async fn send_video_inner(
+        &self,
+        room: &str,
+        file: &EncodedFile,
+        caption: &str,
+        reply_to: Option<&str>,
+        job_id: Option<&str>,
+    ) -> BotResult<()> {
+        let room_handle = self.room(room)?;
+        let data = tokio::fs::read(&file.path)
+            .await
+            .map_err(|e| BotError::internal(format!("could not read the video: {e}")))?;
+        let size = data.len();
+        let fallback_link = self.public_video_link(file, job_id);
+
+        if let Some(limit) = self.upload_limit_bytes {
+            if size as u64 > limit {
+                if let Some(link) = fallback_link {
+                    let body = if caption.is_empty() {
+                        format!("Too big to upload here (over {limit} bytes): {link}")
+                    } else {
+                        format!("{caption}\nToo big to upload here (over {limit} bytes): {link}")
+                    };
+                    self.send(room, &body, reply_to).await?;
+                    return Ok(());
+                }
+                return Err(BotError::user(format!(
+                    "The video is {} bytes, over this homeserver's upload limit of {} bytes. \
+                     Try a shorter video.",
+                    size, limit
+                )));
+            }
+        }
+
+        let mut info = json!({ "mimetype": file.mime, "size": size });
+        if file.mime.starts_with("video/") {
+            let (ffmpeg, ffprobe) = ffmpeg_bins();
+            let (measured, mut thumb) = tokio::join!(
+                probe_video(&ffprobe, &file.path),
+                video_thumbnail(&ffmpeg, &file.path, "1")
+            );
+            if thumb.is_none() {
+                thumb = video_thumbnail(&ffmpeg, &file.path, "0").await;
+            }
+            if let Some((w, h, duration_ms)) = measured {
+                if w > 0 && h > 0 {
+                    info["w"] = json!(w);
+                    info["h"] = json!(h);
+                }
+                if duration_ms > 0 {
+                    info["duration"] = json!(duration_ms);
+                }
+            }
+            if let Some(thumb_bytes) = thumb {
+                let thumb_len = thumb_bytes.len();
+                if let Ok(tresp) = self
+                    .client
+                    .media()
+                    .upload(&mime::IMAGE_JPEG, thumb_bytes, None)
+                    .await
+                {
+                    info["thumbnail_url"] = json!(tresp.content_uri.to_string());
+                    info["thumbnail_info"] = json!({
+                        "mimetype": "image/jpeg",
+                        "size": thumb_len,
+                    });
+                }
+            }
+        }
+
+        let mime = file
+            .mime
+            .parse::<mime::Mime>()
+            .unwrap_or(mime::APPLICATION_OCTET_STREAM);
+        let uploaded = match self.client.media().upload(&mime, data, None).await {
+            Ok(u) => u,
+            Err(e) => {
+                if let Some(link) = fallback_link {
+                    let body = if caption.is_empty() {
+                        format!("The upload failed ({e}). {link}")
+                    } else {
+                        format!("{caption}\nThe upload failed ({e}). {link}")
+                    };
+                    self.send(room, &body, reply_to).await?;
+                    return Ok(());
+                }
+                return Err(BotError::user(format!("The upload failed ({e}).")));
+            }
+        };
+        let mut content = json!({
+            "msgtype": "m.video",
+            "body": if caption.is_empty() { file.filename.as_str() } else { caption },
+            "filename": file.filename,
+            "url": uploaded.content_uri.to_string(),
+            "info": info,
+        });
+        reply_relation(&mut content, reply_to);
+        if let Err(e) = room_handle.send_raw("m.room.message", content).await {
+            if let Some(link) = fallback_link {
+                let body = if caption.is_empty() {
+                    format!("The upload failed ({e}). {link}")
+                } else {
+                    format!("{caption}\nThe upload failed ({e}). {link}")
+                };
+                self.send(room, &body, reply_to).await?;
+                return Ok(());
+            }
+            return Err(BotError::user(format!("The upload failed ({e}).")));
+        }
+        Ok(())
+    }
+}
+
+fn ffmpeg_bins() -> (PathBuf, PathBuf) {
+    let ffmpeg = std::env::var("YTP_FFMPEG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let ffprobe = ffmpeg
+        .parent()
+        .and_then(|dir| {
+            let name = ffmpeg.file_name()?.to_string_lossy().to_lowercase();
+            if name.starts_with("ffmpeg") {
+                let ext = if name.ends_with(".exe") { ".exe" } else { "" };
+                let cand = dir.join(format!("ffprobe{ext}"));
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            None
+        })
+        .unwrap_or_else(|| PathBuf::from("ffprobe"));
+    (ffmpeg, ffprobe)
+}
+
+fn parse_ffprobe_info(stdout: &[u8]) -> Option<(u64, u64, u64)> {
+    let v: serde_json::Value = serde_json::from_slice(stdout).ok()?;
+    let st = v.get("streams")?.as_array()?.first()?;
+    let w = st.get("width").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let h = st.get("height").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let dur_secs = v
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|d| {
+            d.as_f64()
+                .or_else(|| d.as_str().and_then(|s| s.parse::<f64>().ok()))
+        })
+        .unwrap_or(0.0);
+    let duration_ms = if dur_secs.is_finite() && dur_secs > 0.0 {
+        (dur_secs * 1000.0).round() as u64
+    } else {
+        0
+    };
+    Some((w, h, duration_ms))
+}
+
+async fn probe_video(ffprobe: &Path, path: &Path) -> Option<(u64, u64, u64)> {
+    let mut cmd = tokio::process::Command::new(ffprobe);
+    cmd.args([
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height:format=duration",
+        "-of",
+        "json",
+    ])
+    .arg(path)
+    .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_ffprobe_info(&out.stdout)
+}
+
+async fn video_thumbnail(ffmpeg: &Path, path: &Path, seek: &str) -> Option<Vec<u8>> {
+    let mut cmd = tokio::process::Command::new(ffmpeg);
+    cmd.args(["-v", "error", "-ss", seek, "-i"])
+        .arg(path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=480:-2",
+            "-f",
+            "image2",
+            "-c:v",
+            "mjpeg",
+            "-",
+        ])
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(Duration::from_secs(30), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if out.status.success() && !out.stdout.is_empty() {
+        Some(out.stdout)
+    } else {
+        None
     }
 }
 
@@ -180,6 +417,28 @@ impl ChatTransport for MatrixTransport {
         Ok(resp.event_id.to_string())
     }
 
+    async fn send_html(
+        &self,
+        room: &str,
+        text: &str,
+        html: &str,
+        reply_to: Option<&str>,
+    ) -> BotResult<String> {
+        let room = self.room(room)?;
+        let mut content = json!({
+            "msgtype": "m.notice",
+            "body": text,
+            "format": "org.matrix.custom.html",
+            "formatted_body": html,
+        });
+        reply_relation(&mut content, reply_to);
+        let resp = room
+            .send_raw("m.room.message", content)
+            .await
+            .map_err(|e| BotError::internal(format!("could not send a message: {e}")))?;
+        Ok(resp.event_id.to_string())
+    }
+
     async fn edit(&self, room: &str, message_id: &str, text: &str) -> BotResult<()> {
         let room = self.room(room)?;
         room.send_raw(
@@ -213,6 +472,20 @@ impl ChatTransport for MatrixTransport {
         if let Err(e) = sent {
             tracing::debug!(error = %e, "could not react to a message");
         }
+    }
+
+    async fn lookup_midi(&self, room: &str, event_id: &str) -> Option<MidiRef> {
+        let room = self.room(room).ok()?;
+        let ev_id = EventId::parse(event_id).ok()?;
+        let tl = room.event(&ev_id, None).await.ok()?;
+        let ev = tl.raw().deserialize().ok()?;
+        let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+            SyncMessageLikeEvent::Original(orig),
+        )) = ev
+        else {
+            return None;
+        };
+        midi_from_content(&orig.content).map(|(_, midi)| midi)
     }
 
     async fn fetch_midi(&self, midi: &MidiRef) -> BotResult<MidiFile> {
@@ -255,42 +528,19 @@ impl ChatTransport for MatrixTransport {
         caption: &str,
         reply_to: Option<&str>,
     ) -> BotResult<()> {
-        let room = self.room(room)?;
-        let data = tokio::fs::read(&file.path)
+        self.send_video_inner(room, file, caption, reply_to, None).await
+    }
+
+    async fn send_video_for_job(
+        &self,
+        room: &str,
+        file: &EncodedFile,
+        caption: &str,
+        reply_to: Option<&str>,
+        job_id: &str,
+    ) -> BotResult<()> {
+        self.send_video_inner(room, file, caption, reply_to, Some(job_id))
             .await
-            .map_err(|e| BotError::internal(format!("could not read the video: {e}")))?;
-        let size = data.len();
-        if let Some(limit) = self.upload_limit_bytes {
-            if size as u64 > limit {
-                return Err(BotError::user(format!(
-                    "The video is {} bytes, over this homeserver's upload limit of {} bytes. \
-                     Try a shorter video.",
-                    size, limit
-                )));
-            }
-        }
-        let mime = file
-            .mime
-            .parse::<mime::Mime>()
-            .unwrap_or(mime::APPLICATION_OCTET_STREAM);
-        let uploaded = self
-            .client
-            .media()
-            .upload(&mime, data, None)
-            .await
-            .map_err(|e| BotError::user(format!("The upload failed ({e}).")))?;
-        let mut content = json!({
-            "msgtype": "m.video",
-            "body": if caption.is_empty() { file.filename.as_str() } else { caption },
-            "filename": file.filename,
-            "url": uploaded.content_uri.to_string(),
-            "info": { "mimetype": file.mime, "size": size },
-        });
-        reply_relation(&mut content, reply_to);
-        room.send_raw("m.room.message", content)
-            .await
-            .map_err(|e| BotError::user(format!("The upload failed ({e}).")))?;
-        Ok(())
     }
 }
 
@@ -313,6 +563,7 @@ pub struct MatrixBot {
 
 impl MatrixBot {
     pub fn new(settings: MatrixSettings, core: Arc<BotCore>, status: Arc<StatusHandle>) -> Self {
+        core.set_cooldown(Some(settings.cooldown));
         Self {
             settings,
             core,
@@ -355,6 +606,7 @@ impl MatrixBot {
             transport: MatrixTransport {
                 client: client.clone(),
                 upload_limit_bytes,
+                public_url: self.settings.public_url.clone(),
             },
             own,
             prefix: self.settings.prefix.clone(),
@@ -633,13 +885,8 @@ async fn on_encrypted(shared: Arc<Shared>, ev: OriginalSyncRoomEncryptedEvent, r
         .await;
 }
 
-/// Turn a Matrix message into the core's idea of one, if it carries anything
-/// the bot understands.
-fn chat_event(room: &Room, ev: &OriginalSyncRoomMessageEvent) -> Option<ChatEvent> {
-    if matches!(ev.content.relates_to, Some(Relation::Replacement(_))) {
-        // An edit of an earlier message is not a new command.
-        return None;
-    }
+/// Extract a remembered MIDI attachment (and optional caption) from a Matrix message.
+fn midi_from_content(content: &RoomMessageEventContent) -> Option<(String, MidiRef)> {
     let midi_of = |name: &str, mime: Option<&str>, size: Option<u64>, source: &MediaSource| {
         if !is_midi(Some(name), mime) {
             return None;
@@ -658,9 +905,7 @@ fn chat_event(room: &Room, ev: &OriginalSyncRoomMessageEvent) -> Option<ChatEven
         }
     };
 
-    let (text, midi) = match &ev.content.msgtype {
-        MessageType::Text(t) => (t.body.clone(), None),
-        MessageType::Notice(n) => (n.body.clone(), None),
+    match &content.msgtype {
         MessageType::File(f) => {
             let info = f.info.as_deref();
             let midi = midi_of(
@@ -669,7 +914,7 @@ fn chat_event(room: &Room, ev: &OriginalSyncRoomMessageEvent) -> Option<ChatEven
                 info.and_then(|i| i.size).map(u64::from),
                 &f.source,
             )?;
-            (f.caption().unwrap_or("").to_string(), Some(midi))
+            Some((f.caption().unwrap_or("").to_string(), midi))
         }
         MessageType::Audio(a) => {
             let info = a.info.as_deref();
@@ -679,7 +924,26 @@ fn chat_event(room: &Room, ev: &OriginalSyncRoomMessageEvent) -> Option<ChatEven
                 info.and_then(|i| i.size).map(u64::from),
                 &a.source,
             )?;
-            (a.caption().unwrap_or("").to_string(), Some(midi))
+            Some((a.caption().unwrap_or("").to_string(), midi))
+        }
+        _ => None,
+    }
+}
+
+/// Turn a Matrix message into the core's idea of one, if it carries anything
+/// the bot understands.
+fn chat_event(room: &Room, ev: &OriginalSyncRoomMessageEvent) -> Option<ChatEvent> {
+    if matches!(ev.content.relates_to, Some(Relation::Replacement(_))) {
+        // An edit of an earlier message is not a new command.
+        return None;
+    }
+
+    let (text, midi) = match &ev.content.msgtype {
+        MessageType::Text(t) => (t.body.clone(), None),
+        MessageType::Notice(n) => (n.body.clone(), None),
+        MessageType::File(_) | MessageType::Audio(_) => {
+            let (caption, midi) = midi_from_content(&ev.content)?;
+            (caption, Some(midi))
         }
         _ => return None,
     };
@@ -732,5 +996,12 @@ mod tests {
     #[test]
     fn a_limit_below_every_preset_is_reported() {
         assert_eq!(chosen(Some(5 * MB)), Err(5 * MB));
+    }
+
+    #[test]
+    fn ffprobe_json_parses_dimensions_and_duration_ms() {
+        let json = br#"{"streams":[{"width":1280,"height":720}],"format":{"duration":"2.500"}}"#;
+        assert_eq!(parse_ffprobe_info(json), Some((1280, 720, 2500)));
+        assert_eq!(parse_ffprobe_info(b"{}"), None);
     }
 }

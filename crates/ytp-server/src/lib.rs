@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod bots;
+pub mod cli;
 pub mod config;
 pub mod encode;
 pub mod error;

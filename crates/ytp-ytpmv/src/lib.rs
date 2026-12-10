@@ -26,6 +26,7 @@ pub mod video;
 
 use std::fmt;
 
+pub use samples::{extract_sample_video, extract_sample_video_with};
 pub use ytp_music::SR;
 
 /// Frames per second of the picture.

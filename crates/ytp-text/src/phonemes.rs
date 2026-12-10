@@ -5,21 +5,49 @@
 //! Per-corpus `pronunciations.csv` overrides apply while a
 //! [`crate::userdict::Scope`] is active on the thread.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use regex::Regex;
 
+use crate::cmudict::FnvBuildHasher;
 use crate::{clen, cmudict, cslice, num2words, userdict};
 
 pub type Phones = Vec<String>;
 
-const VOWELS: [&str; 15] = [
-    "AA", "AE", "AH", "AO", "AW", "AY", "EH", "ER", "EY", "IH", "IY", "OW", "OY", "UH", "UW",
-];
-
+#[inline]
 pub fn is_vowel(phone: &str) -> bool {
-    VOWELS.contains(&phone)
+    matches!(
+        phone,
+        "AA" | "AE" | "AH" | "AO" | "AW" | "AY" | "EH" | "ER" | "EY" | "IH" | "IY" | "OW" | "OY"
+            | "UH" | "UW"
+    )
+}
+
+#[inline]
+fn lower_cow(s: &str) -> Cow<'_, str> {
+    if s.is_ascii() {
+        if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(s.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(s)
+        }
+    } else if s.chars().any(char::is_uppercase) {
+        Cow::Owned(s.to_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+#[inline]
+fn raw_to_phones(raw: &str) -> Phones {
+    let n = raw.bytes().filter(|&b| b == b' ').count() + 1;
+    let mut out = Vec::with_capacity(n);
+    for p in raw.split(' ') {
+        out.push(p.to_string());
+    }
+    out
 }
 
 /// Phoneme tables the Python module spells out in source.
@@ -102,17 +130,19 @@ fn re_ending() -> &'static Regex {
     R.get_or_init(|| Regex::new(r"([bcdfghjklmnpqrstvwxz])re(s?)$").unwrap())
 }
 
+#[inline]
 fn dict(word: &str) -> Option<Phones> {
-    cmudict::get(word)
+    cmudict::get_raw(word).map(raw_to_phones)
 }
 
-fn base_phones(b: &str) -> Option<Phones> {
-    dict(b)
+#[inline]
+fn base_phones_raw(b: &str) -> Option<&'static str> {
+    cmudict::get_raw(b)
 }
 
 pub(crate) fn letters_to_phones(letters: &str) -> Option<Phones> {
     let t = tables();
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(letters.len() * 2);
     for ch in letters.chars() {
         out.extend(t.letter_names.get(&ch)?.iter().cloned());
     }
@@ -128,43 +158,51 @@ fn number_to_phones(digits: &str, ordinal: bool) -> Option<Phones> {
         num2words::cardinal(n)
     };
     let mut out = Vec::new();
+    let mut clean = String::new();
     for part in spoken.split(|c: char| c.is_whitespace() || c == '-') {
-        let part: String = part
-            .to_lowercase()
-            .chars()
-            .filter(|c| c.is_ascii_lowercase())
-            .collect();
-        if part.is_empty() {
+        clean.clear();
+        for &b in part.as_bytes() {
+            let lc = b.to_ascii_lowercase();
+            if lc.is_ascii_lowercase() {
+                clean.push(lc as char);
+            }
+        }
+        if clean.is_empty() {
             continue;
         }
-        out.extend(dict(&part)?);
+        let raw = cmudict::get_raw(&clean)?;
+        for p in raw.split(' ') {
+            out.push(p.to_string());
+        }
     }
     (!out.is_empty()).then_some(out)
 }
 
 /// `re.findall(r"[a-z]+|\d+", w)`
-fn alnum_parts(w: &str) -> Vec<String> {
-    let mut parts: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut kind = 0; // 1 letters, 2 digits
-    for c in w.chars() {
-        let k = if c.is_ascii_lowercase() {
-            1
-        } else if c.is_ascii_digit() {
-            2
+fn alnum_parts(w: &str) -> Vec<&str> {
+    let mut parts: Vec<&str> = Vec::new();
+    let bytes = w.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_lowercase() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_lowercase() {
+                i += 1;
+            }
+            parts.push(&w[start..i]);
+        } else if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            parts.push(&w[start..i]);
         } else {
-            0
-        };
-        if k != kind && !cur.is_empty() {
-            parts.push(std::mem::take(&mut cur));
+            // Non-ASCII chars are skipped (matching `[a-z]+|\d+`).
+            i += w[i..].chars().next().map_or(1, char::len_utf8);
         }
-        kind = k;
-        if k != 0 {
-            cur.push(c);
-        }
-    }
-    if !cur.is_empty() {
-        parts.push(cur);
     }
     parts
 }
@@ -172,7 +210,7 @@ fn alnum_parts(w: &str) -> Vec<String> {
 /// ps5, v8, xr6, i30: letters read out (or as a word), digits as a number.
 fn alphanumeric_phones(w: &str) -> Option<Phones> {
     let parts = alnum_parts(w);
-    let is_digits = |p: &String| p.chars().all(|c| c.is_ascii_digit());
+    let is_digits = |p: &&str| p.bytes().all(|b| b.is_ascii_digit());
     if parts.is_empty() || !parts.iter().any(is_digits) || parts.iter().all(is_digits) {
         return None;
     }
@@ -189,90 +227,153 @@ fn alphanumeric_phones(w: &str) -> Option<Phones> {
 }
 
 fn americanised(w: &str) -> Vec<String> {
-    let mut seen: HashSet<String> = HashSet::new();
+    let has_brit = BRITISH_ANYWHERE.iter().any(|(b, _)| w.contains(b));
+    let has_re = w.ends_with("re") || w.ends_with("res");
+    if !has_brit && !has_re {
+        return Vec::new();
+    }
+    let mut seen: HashSet<String> = HashSet::with_capacity(4);
     seen.insert(w.to_string());
     let mut out = Vec::new();
-    for (british, american) in BRITISH_ANYWHERE {
-        if w.contains(british) {
-            let cand = w.replace(british, american);
-            if seen.insert(cand.clone()) {
-                out.push(cand);
+    if has_brit {
+        for (british, american) in BRITISH_ANYWHERE {
+            if w.contains(british) {
+                let cand = w.replace(british, american);
+                if seen.insert(cand.clone()) {
+                    out.push(cand);
+                }
             }
         }
     }
-    let cand = re_ending().replace(w, "${1}er${2}").into_owned();
-    if seen.insert(cand.clone()) {
-        out.push(cand);
+    if has_re {
+        let cand = re_ending().replace(w, "${1}er${2}").into_owned();
+        if seen.insert(cand.clone()) {
+            out.push(cand);
+        }
     }
-    let mut both = w.to_string();
-    for (british, american) in BRITISH_ANYWHERE {
-        both = both.replace(british, american);
-    }
-    let both = re_ending().replace(&both, "${1}er${2}").into_owned();
-    if seen.insert(both.clone()) {
-        out.push(both);
+    if has_brit {
+        let mut both = w.to_string();
+        for (british, american) in BRITISH_ANYWHERE {
+            if both.contains(british) {
+                both = both.replace(british, american);
+            }
+        }
+        if has_re {
+            both = re_ending().replace(&both, "${1}er${2}").into_owned();
+        }
+        if seen.insert(both.clone()) {
+            out.push(both);
+        }
     }
     out
 }
 
-fn spelling_variants(w: &str) -> Vec<String> {
-    let mut out = Vec::new();
+fn direct_spelling_variants(w: &str) -> Option<Phones> {
     let n = clen(w);
+    let mut buf = String::with_capacity(w.len() + 8);
     if n > 3 && w.ends_with("nt") {
-        out.push(format!("{}'t", cslice(w, 0, n - 1)));
+        buf.clear();
+        buf.push_str(cslice(w, 0, n - 1));
+        buf.push_str("'t");
+        if let Some(raw) = cmudict::get_raw(&buf) {
+            return Some(raw_to_phones(raw));
+        }
     }
     for suffix in CONTRACTION_ENDINGS {
         if n > suffix.len() && w.ends_with(suffix) {
-            out.push(format!("{}'{suffix}", cslice(w, 0, n - suffix.len())));
+            buf.clear();
+            buf.push_str(cslice(w, 0, n - suffix.len()));
+            buf.push('\'');
+            buf.push_str(suffix);
+            if let Some(raw) = cmudict::get_raw(&buf) {
+                return Some(raw_to_phones(raw));
+            }
         }
     }
     for (british, american) in BRITISH_ENDINGS {
         if n > british.len() + 1 && w.ends_with(british) {
-            out.push(format!("{}{american}", cslice(w, 0, n - british.len())));
+            buf.clear();
+            buf.push_str(cslice(w, 0, n - british.len()));
+            buf.push_str(american);
+            if let Some(raw) = cmudict::get_raw(&buf) {
+                return Some(raw_to_phones(raw));
+            }
         }
     }
     if n > 4 && w.ends_with("re") {
-        let third = w.chars().nth(n - 3).unwrap_or('a');
+        let third = if w.is_ascii() {
+            w.as_bytes()[n - 3] as char
+        } else {
+            w.chars().nth(n - 3).unwrap_or('a')
+        };
         if !"aeiou".contains(third) {
-            out.push(format!("{}er", cslice(w, 0, n - 2)));
+            buf.clear();
+            buf.push_str(cslice(w, 0, n - 2));
+            buf.push_str("er");
+            if let Some(raw) = cmudict::get_raw(&buf) {
+                return Some(raw_to_phones(raw));
+            }
         }
     }
-    out
+    None
+}
+
+#[inline]
+fn has_triple_run(w: &str) -> bool {
+    let mut prev: Option<char> = None;
+    let mut count = 0usize;
+    for c in w.chars() {
+        if prev == Some(c) {
+            count += 1;
+            if count >= 3 {
+                return true;
+            }
+        } else {
+            prev = Some(c);
+            count = 1;
+        }
+    }
+    false
 }
 
 /// `re.sub(r"(.)\1{2,}", repl, w)` with `repl` one or two copies of the char.
 fn squash_runs(w: &str, keep: usize) -> String {
-    let chars: Vec<char> = w.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let mut j = i;
-        while j < chars.len() && chars[j] == chars[i] {
-            j += 1;
+    let mut out = String::with_capacity(w.len());
+    let mut chars = w.chars().peekable();
+    while let Some(c) = chars.next() {
+        let mut run = 1usize;
+        while chars.peek() == Some(&c) {
+            chars.next();
+            run += 1;
         }
-        let run = j - i;
-        if run >= 3 {
-            for _ in 0..keep {
-                out.push(chars[i]);
-            }
-        } else {
-            for _ in 0..run {
-                out.push(chars[i]);
-            }
+        let n = if run >= 3 { keep } else { run };
+        for _ in 0..n {
+            out.push(c);
         }
-        i = j;
     }
     out
 }
 
 /// `re.fullmatch(r"(.{2,3}?)\1{1,}", w)`: the repeated syllable.
-fn repeated_syllable(w: &str) -> Option<String> {
+fn repeated_syllable(w: &str) -> Option<Cow<'_, str>> {
+    if w.is_ascii() {
+        let b = w.as_bytes();
+        for unit in 2..=3 {
+            if b.len() >= unit * 2 && b.len().is_multiple_of(unit) {
+                let head = &b[..unit];
+                if b.chunks(unit).all(|c| c == head) {
+                    return Some(Cow::Borrowed(&w[..unit]));
+                }
+            }
+        }
+        return None;
+    }
     let chars: Vec<char> = w.chars().collect();
     for unit in 2..=3 {
         if chars.len() >= unit * 2 && chars.len().is_multiple_of(unit) {
             let head = &chars[..unit];
             if chars.chunks(unit).all(|c| c == head) {
-                return Some(head.iter().collect());
+                return Some(Cow::Owned(head.iter().collect()));
             }
         }
     }
@@ -282,7 +383,7 @@ fn repeated_syllable(w: &str) -> Option<String> {
 fn ordinal_digits(w: &str) -> Option<&str> {
     for suf in ["st", "nd", "rd", "th"] {
         if let Some(d) = w.strip_suffix(suf) {
-            if !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()) {
+            if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) {
                 return Some(d);
             }
         }
@@ -315,15 +416,13 @@ fn direct_base(w: &str) -> Option<Phones> {
     if let Some(p) = dict(w) {
         return Some(p);
     }
-    for variant in spelling_variants(w) {
-        if let Some(p) = dict(&variant) {
-            return Some(p);
-        }
+    if let Some(p) = direct_spelling_variants(w) {
+        return Some(p);
     }
     if let Some(p) = t.said_as_word.get(w) {
         return Some(p.clone());
     }
-    if !w.is_empty() && w.chars().all(|c| c.is_ascii_digit()) {
+    if !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()) {
         return number_to_phones(w, false);
     }
     if let Some(d) = ordinal_digits(w) {
@@ -332,27 +431,32 @@ fn direct_base(w: &str) -> Option<Phones> {
     if t.spelled_out.contains(w) {
         return letters_to_phones(w);
     }
-    for keep in [1, 2] {
-        let squashed = squash_runs(w, keep);
-        if squashed == w {
-            continue;
-        }
-        if let Some(p) = t.overrides.get(&squashed).or_else(|| t.said_as_word.get(&squashed)) {
-            return Some(p.clone());
-        }
-        if let Some(p) = dict(&squashed) {
-            return Some(p);
+    if has_triple_run(w) {
+        for keep in [1, 2] {
+            let squashed = squash_runs(w, keep);
+            if squashed == w {
+                continue;
+            }
+            if let Some(p) = t.overrides.get(&squashed).or_else(|| t.said_as_word.get(&squashed)) {
+                return Some(p.clone());
+            }
+            if let Some(p) = dict(&squashed) {
+                return Some(p);
+            }
         }
     }
     if let Some(unit) = repeated_syllable(w) {
-        if let Some(p) = dict(&unit) {
+        if let Some(p) = dict(unit.as_ref()) {
             return Some(p);
         }
-        if let Some(p) = t.said_as_word.get(&unit) {
+        if let Some(p) = t.said_as_word.get(unit.as_ref()) {
             return Some(p.clone());
         }
     }
-    alphanumeric_phones(w)
+    if w.bytes().any(|b| b.is_ascii_lowercase()) && w.bytes().any(|b| b.is_ascii_digit()) {
+        return alphanumeric_phones(w);
+    }
+    None
 }
 
 const SUFFIX_PHONES: [(&str, &[&str]); 11] = [
@@ -385,19 +489,6 @@ fn s(v: &[&str]) -> Phones {
     v.iter().map(|x| x.to_string()).collect()
 }
 
-fn bases_for(stem: &str) -> Vec<String> {
-    let mut out = vec![stem.to_string(), format!("{stem}e")];
-    let ch: Vec<char> = stem.chars().collect();
-    let n = ch.len();
-    if n > 2 && ch[n - 1] == ch[n - 2] && DOUBLE.contains(ch[n - 1]) {
-        out.push(cslice(stem, 0, n - 1).to_string());
-    }
-    if let Some(base) = stem.strip_suffix('i') {
-        out.push(format!("{base}y"));
-    }
-    out
-}
-
 fn voiced_ending(phones: &[String]) -> Phones {
     let last = phones.last().map(String::as_str).unwrap_or("");
     if last == "T" || last == "D" {
@@ -410,15 +501,34 @@ fn voiced_ending(phones: &[String]) -> Phones {
     }
 }
 
+#[inline]
+fn ends_double_consonant(stem: &str) -> Option<&str> {
+    if stem.is_ascii() {
+        let b = stem.as_bytes();
+        let m = b.len();
+        if m > 2 && b[m - 1] == b[m - 2] && DOUBLE.as_bytes().contains(&b[m - 1]) {
+            return Some(&stem[..m - 1]);
+        }
+        return None;
+    }
+    let mut it = stem.chars().rev();
+    let last = it.next()?;
+    let prev = it.next()?;
+    let m = stem.chars().count();
+    if m > 2 && last == prev && DOUBLE.contains(last) {
+        Some(cslice(stem, 0, m - 1))
+    } else {
+        None
+    }
+}
+
 fn suffixed(w: &str) -> Option<Phones> {
     let n = clen(w);
     for suffix in ["ed", "ing"] {
         if n > suffix.len() + 2 && w.ends_with(suffix) {
             let stem = cslice(w, 0, n - suffix.len());
-            let sc: Vec<char> = stem.chars().collect();
-            let m = sc.len();
-            if m > 2 && sc[m - 1] == sc[m - 2] && DOUBLE.contains(sc[m - 1]) {
-                if let Some(mut got) = direct(cslice(stem, 0, m - 1)) {
+            if let Some(trimmed) = ends_double_consonant(stem) {
+                if let Some(mut got) = direct(trimmed) {
                     if suffix == "ing" {
                         got.extend(s(&["IH", "NG"]));
                     } else {
@@ -430,19 +540,40 @@ fn suffixed(w: &str) -> Option<Phones> {
             }
         }
     }
+    let mut buf = String::with_capacity(w.len() + 2);
     for (suffix, phones) in SUFFIX_PHONES {
         if n <= suffix.len() + 2 || !w.ends_with(suffix) {
             continue;
         }
         let stem = cslice(w, 0, n - suffix.len());
-        for base in bases_for(stem) {
-            if let Some(mut got) = direct(&base) {
-                if phones[0] == "IY" && got.last().map(String::as_str) == Some("IY") {
-                    got.extend(s(&phones[1..]));
-                } else {
-                    got.extend(s(phones));
-                }
-                return Some(got);
+        let try_append = |mut got: Phones| -> Phones {
+            if phones[0] == "IY" && got.last().map(String::as_str) == Some("IY") {
+                got.extend(s(&phones[1..]));
+            } else {
+                got.extend(s(phones));
+            }
+            got
+        };
+        if let Some(got) = direct(stem) {
+            return Some(try_append(got));
+        }
+        buf.clear();
+        buf.push_str(stem);
+        buf.push('e');
+        if let Some(got) = direct(&buf) {
+            return Some(try_append(got));
+        }
+        if let Some(trimmed) = ends_double_consonant(stem) {
+            if let Some(got) = direct(trimmed) {
+                return Some(try_append(got));
+            }
+        }
+        if let Some(base) = stem.strip_suffix('i') {
+            buf.clear();
+            buf.push_str(base);
+            buf.push('y');
+            if let Some(got) = direct(&buf) {
+                return Some(try_append(got));
             }
         }
     }
@@ -454,8 +585,7 @@ fn resolve_simple(w: &str) -> Option<Phones> {
         return Some(r);
     }
     let n = clen(w);
-    let s_after = |bp: &Phones| -> &'static str {
-        let last = bp.last().map(String::as_str).unwrap_or("");
+    let s_after = |last: &str| -> &'static str {
         if ["P", "T", "K", "F", "TH"].contains(&last) {
             "S"
         } else {
@@ -464,38 +594,55 @@ fn resolve_simple(w: &str) -> Option<Phones> {
     };
     if n > 3 && w.ends_with('s') {
         if w.ends_with("es") {
-            if let Some(mut bp) = base_phones(cslice(w, 0, n - 2)) {
-                let last = bp.last().cloned().unwrap_or_default();
-                if ["S", "Z", "SH", "ZH", "CH", "JH"].contains(&last.as_str()) {
+            if let Some(raw) = base_phones_raw(cslice(w, 0, n - 2)) {
+                let mut bp = raw_to_phones(raw);
+                let last = bp.last().map(String::as_str).unwrap_or("");
+                if ["S", "Z", "SH", "ZH", "CH", "JH"].contains(&last) {
                     bp.extend(s(&["IH", "Z"]));
                 } else {
-                    bp.push(s_after(&bp).to_string());
+                    bp.push(s_after(last).to_string());
                 }
                 return Some(bp);
             }
         }
-        if let Some(mut bp) = base_phones(cslice(w, 0, n - 1)) {
-            bp.push(s_after(&bp).to_string());
+        if let Some(raw) = base_phones_raw(cslice(w, 0, n - 1)) {
+            let mut bp = raw_to_phones(raw);
+            let last = bp.last().map(String::as_str).unwrap_or("");
+            bp.push(s_after(last).to_string());
             return Some(bp);
         }
     }
+    let mut buf = String::with_capacity(w.len() + 2);
     if n > 4 && w.ends_with("ing") {
         let stem = cslice(w, 0, n - 3);
-        if let Some(mut bp) = base_phones(stem).or_else(|| base_phones(&format!("{stem}e"))) {
+        let raw = base_phones_raw(stem).or_else(|| {
+            buf.clear();
+            buf.push_str(stem);
+            buf.push('e');
+            base_phones_raw(&buf)
+        });
+        if let Some(raw) = raw {
+            let mut bp = raw_to_phones(raw);
             bp.extend(s(&["IH", "NG"]));
             return Some(bp);
         }
     }
     if n > 3 && w.ends_with("ed") {
         let stem = cslice(w, 0, n - 2);
-        let bp = base_phones(stem)
-            .or_else(|| base_phones(&format!("{stem}e")))
-            .or_else(|| base_phones(cslice(w, 0, n - 1)));
-        if let Some(mut bp) = bp {
-            let last = bp.last().cloned().unwrap_or_default();
+        let raw = base_phones_raw(stem)
+            .or_else(|| {
+                buf.clear();
+                buf.push_str(stem);
+                buf.push('e');
+                base_phones_raw(&buf)
+            })
+            .or_else(|| base_phones_raw(cslice(w, 0, n - 1)));
+        if let Some(raw) = raw {
+            let mut bp = raw_to_phones(raw);
+            let last = bp.last().map(String::as_str).unwrap_or("");
             if last == "T" || last == "D" {
                 bp.extend(s(&["IH", "D"]));
-            } else if ["P", "K", "F", "S", "SH", "CH", "TH"].contains(&last.as_str()) {
+            } else if ["P", "K", "F", "S", "SH", "CH", "TH"].contains(&last) {
                 bp.push("T".into());
             } else {
                 bp.push("D".into());
@@ -506,25 +653,25 @@ fn resolve_simple(w: &str) -> Option<Phones> {
     None
 }
 
-fn compute(word: &str) -> Option<Phones> {
-    let w = word.to_lowercase();
-    if let Some(r) = resolve_simple(&w) {
+fn compute_lower(w: &str) -> Option<Phones> {
+    if let Some(r) = resolve_simple(w) {
         return Some(r);
     }
-    for cand in americanised(&w) {
+    for cand in americanised(w) {
         if let Some(r) = resolve_simple(&cand) {
             return Some(r);
         }
     }
-    if let Some(r) = suffixed(&w) {
+    if let Some(r) = suffixed(w) {
         return Some(r);
     }
-    let n = clen(&w);
+    let n = clen(w);
     for (prefix, phones) in PREFIX_PHONES {
         if n > prefix.len() + 2 && w.starts_with(prefix) {
-            let rest = cslice(&w, prefix.len(), n);
+            let rest = cslice(w, prefix.len(), n);
             if let Some(got) = resolve_simple(rest).or_else(|| suffixed(rest)) {
-                let mut out = s(phones);
+                let mut out = Vec::with_capacity(phones.len() + got.len());
+                out.extend(phones.iter().map(|x| (*x).to_string()));
                 out.extend(got);
                 return Some(out);
             }
@@ -533,38 +680,56 @@ fn compute(word: &str) -> Option<Phones> {
     // Compound: the longest first half that is a word with a word after it.
     let mut i = n as i64 - 2;
     while i > 1 {
-        let (a, b) = (direct(cslice(&w, 0, i as usize)), direct(cslice(&w, i as usize, n)));
-        if let (Some(mut a), Some(b)) = (a, b) {
-            a.extend(b);
-            return Some(a);
+        let iu = i as usize;
+        if let Some(mut a) = direct(cslice(w, 0, iu)) {
+            if let Some(b) = direct(cslice(w, iu, n)) {
+                a.extend(b);
+                return Some(a);
+            }
         }
         i -= 1;
     }
     None
 }
 
-/// ARPAbet phonemes (no stress digits) for `word`, or `None`.
-pub fn word_to_phonemes(word: &str) -> Option<Phones> {
+/// Cached `Arc<Vec<String>>` ARPAbet phonemes (no stress digits) for `word`, or `None`.
+///
+/// Avoids cloning the phoneme vector on cache hits and avoids lowercasing
+/// allocations when `word` is already lowercase.
+pub fn word_to_phonemes_arc(word: &str) -> Option<Arc<Vec<String>>> {
+    let key = lower_cow(word);
     if let Some(dict) = userdict::active() {
-        if let Some(hit) = dict.memo.lock().unwrap().get(word) {
+        if let Some(hit) = dict.memo.lock().unwrap().get(key.as_ref()) {
             return hit.clone();
         }
-        let got = compute(word);
-        dict.memo.lock().unwrap().insert(word.to_string(), got.clone());
+        let got = compute_lower(key.as_ref()).map(Arc::new);
+        dict.memo.lock().unwrap().insert(key.into_owned(), got.clone());
         return got;
     }
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<Phones>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache.lock().unwrap().get(word) {
+    type PhoneCache = HashMap<String, Option<Arc<Phones>>, FnvBuildHasher>;
+    static CACHE: OnceLock<RwLock<PhoneCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::with_hasher(FnvBuildHasher::default())));
+    if let Some(hit) = cache.read().unwrap().get(key.as_ref()) {
         return hit.clone();
     }
-    let got = compute(word);
-    let mut c = cache.lock().unwrap();
+    let got = compute_lower(key.as_ref()).map(Arc::new);
+    let mut c = cache.write().unwrap();
     if c.len() > 100_000 {
         c.clear();
     }
-    c.insert(word.to_string(), got.clone());
+    c.insert(key.into_owned(), got.clone());
     got
+}
+
+/// ARPAbet phonemes (no stress digits) for `word`, or `None`.
+pub fn word_to_phonemes(word: &str) -> Option<Phones> {
+    word_to_phonemes_arc(word).map(|a| (*a).clone())
+}
+
+/// Phoneme count for `word` without cloning the phoneme list on cache hits.
+#[inline]
+pub fn phoneme_count(word: &str) -> Option<usize> {
+    word_to_phonemes_arc(word).map(|a| a.len())
 }
 
 const SPELL: &[(&str, &[&str])] = &[
@@ -634,12 +799,22 @@ const SPELL: &[(&str, &[&str])] = &[
 /// A pronunciation for a word nothing in the dictionary covers: real chunks
 /// first, then letter clusters.
 pub fn guess_phonemes(word: &str) -> Option<Phones> {
-    let w: String = word.to_lowercase().chars().filter(|c| c.is_ascii_lowercase()).collect();
+    let w: String = if word.is_ascii() {
+        word.bytes()
+            .filter(|b| b.is_ascii_alphabetic())
+            .map(|b| b.to_ascii_lowercase() as char)
+            .collect()
+    } else {
+        word.to_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_lowercase())
+            .collect()
+    };
     if w.is_empty() {
         return None;
     }
     let n = w.len();
-    let mut out: Phones = Vec::new();
+    let mut out: Phones = Vec::with_capacity(n);
     let mut i = 0;
     while i < n {
         let mut chunk: Option<(Phones, usize)> = None;
@@ -668,6 +843,7 @@ pub fn guess_phonemes(word: &str) -> Option<Phones> {
 }
 
 /// ZH has no corpus coverage: SH stands in for it.
+#[inline]
 pub fn equiv(p: &str) -> &str {
     if p == "ZH" {
         "SH"
@@ -676,17 +852,37 @@ pub fn equiv(p: &str) -> &str {
     }
 }
 
+fn equiv_arc(raw: Arc<Vec<String>>) -> Arc<Vec<String>> {
+    if raw.iter().any(|p| p == "ZH") {
+        Arc::new(raw.iter().map(|p| equiv(p).to_string()).collect())
+    } else {
+        raw
+    }
+}
+
+/// Shared canonical phonemes for a source word (`ZH` -> `SH`), zero-alloc on hit.
+pub fn phones_of_arc(word: &str) -> Option<Arc<Vec<String>>> {
+    word_to_phonemes_arc(word).map(equiv_arc)
+}
+
 /// What the splicer believes a source word contains.
 pub fn phones_of(word: &str) -> Option<Phones> {
-    word_to_phonemes(&word.to_lowercase())
-        .map(|raw| raw.iter().map(|p| equiv(p).to_string()).collect())
+    phones_of_arc(word).map(|a| (*a).clone())
 }
 
 /// The phonemes a splice aims at after ZH->SH; `loose` guesses for unknown words.
 pub fn canonical_phones(word: &str, strict: bool) -> Option<Phones> {
-    let mut raw = word_to_phonemes(word);
-    if raw.is_none() && !strict {
-        raw = guess_phonemes(word);
+    if let Some(raw) = word_to_phonemes_arc(word) {
+        return Some((*equiv_arc(raw)).clone());
     }
-    raw.map(|r| r.iter().map(|p| equiv(p).to_string()).collect())
+    if strict {
+        return None;
+    }
+    guess_phonemes(word).map(|r| {
+        if r.iter().any(|p| p == "ZH") {
+            r.iter().map(|p| equiv(p).to_string()).collect()
+        } else {
+            r
+        }
+    })
 }

@@ -1,29 +1,40 @@
 <script lang="ts">
   import { api, errorText } from '#lib/api.ts';
   import { can } from '#lib/auth.ts';
-  import { corpora, loadCorpora } from '#lib/voice.ts';
+  import { corpora, loadCorpora, selectedVoice } from '#lib/voice.ts';
   import { formatBytes, formatDate } from '#lib/store.ts';
 
-  // The "corpus pack ▾" dropdown of editor.html. Install (.tar.zst) and delete
-  // are real; export has no endpoint in the contract yet.
+  let { corpusName = '' }: { corpusName?: string } = $props();
+
   let file = $state<File | null>(null);
+  let packName = $state('');
+  let replaceExisting = $state(false);
   let input = $state<HTMLInputElement>();
   let busy = $state(false);
   let msg = $state('');
   let msgKind = $state<'ok' | 'err' | ''>('');
 
+  const activeCorpus = $derived(corpusName || $selectedVoice || $corpora[0]?.name || '');
+  const exportHref = $derived(activeCorpus ? api.corpora.exportUrl(activeCorpus) : '#');
+
   async function install() {
     if (!file) return;
     busy = true;
-    msg = `installing ${file.name}…`;
+    msg = `uploading ${(file.size / 1e6).toFixed(1)} MB…`;
     msgKind = '';
     try {
-      const c = await api.corpora.install(file);
+      const c = await api.corpora.install(file, {
+        name: packName.trim() || undefined,
+        replace: replaceExisting
+      });
       msg = `installed “${c.name}”: ${c.words.toLocaleString()} words`;
       msgKind = 'ok';
       file = null;
+      packName = '';
+      replaceExisting = false;
       if (input) input.value = '';
       await loadCorpora();
+      selectedVoice.set(c.name);
     } catch (e) {
       msg = errorText(e);
       msgKind = 'err';
@@ -49,16 +60,40 @@
 <details class="pack">
   <summary>corpus pack ▾</summary>
   <div class="body">
-    <button type="button" class="export" disabled title="not available yet">↓ export current corpus</button>
+    <a
+      class="btn primary export"
+      class:disabled={!activeCorpus}
+      href={exportHref}
+      download={activeCorpus ? `${activeCorpus}.tar.zst` : undefined}
+      aria-disabled={!activeCorpus}
+      onclick={(e) => {
+        if (!activeCorpus) e.preventDefault();
+      }}
+    >
+      ↓ export current corpus
+    </a>
     <div class="hint" style="margin:.4rem 0 .7rem">
-      A .tar.zst of the database, videos, transcripts and pronunciation list — move it to another machine, or keep it as a backup. <i>(export: not available yet)</i>
+      A .tar.zst of the database, videos, transcripts and pronunciation list — move it to another machine, or keep it as a backup.
     </div>
 
     {#if $can('corpus.install')}
       <div class="row">
+        <input type="text" bind:value={packName} placeholder="new corpus name (optional)" aria-label="New corpus name" style="flex:1" />
+      </div>
+      <div class="row">
         <input type="file" accept=".zst,.gz,.tar,.tgz" bind:this={input} onchange={(e) => (file = e.currentTarget.files?.[0] ?? null)} />
       </div>
-      <div class="row"><button type="button" class="primary" style="flex:1" disabled={busy || !file} onclick={install}>↑ install corpus pack</button></div>
+      <div class="row">
+        <label class="chk">
+          <input type="checkbox" bind:checked={replaceExisting} />
+          overwrite if it exists
+        </label>
+      </div>
+      <div class="row">
+        <button type="button" class="primary" style="flex:1" disabled={busy || !file} onclick={install}>
+          {busy ? 'installing…' : '↑ install corpus pack'}
+        </button>
+      </div>
     {/if}
 
     {#if $corpora.length}
@@ -93,8 +128,10 @@
     box-shadow: 0 16px 40px rgba(0, 0, 0, .55); padding: .85rem; z-index: 50;
   }
   @media (max-width: 900px) { .body { right: auto; left: 0; } }
-  .export { width: 100%; }
+  .export { width: 100%; justify-content: center; border-radius: 8px; }
+  .export.disabled { opacity: .4; pointer-events: none; }
   .row { display: flex; gap: .45rem; align-items: center; margin-bottom: .55rem; }
+  .chk { display: flex; gap: .4rem; align-items: center; color: var(--muted); font-size: .74rem; cursor: pointer; }
   .installed { display: flex; flex-direction: column; gap: .3rem; max-height: 12rem; overflow-y: auto; }
   .c { display: grid; grid-template-columns: 1fr auto; gap: .1rem .5rem; align-items: center; padding: .3rem .1rem; border-bottom: 1px solid var(--line); }
   .c b { font-weight: 500; }

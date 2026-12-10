@@ -60,48 +60,89 @@ async fn wait_done(t: &TestApp, auth: &Auth, id: &str) -> Value {
 }
 
 #[tokio::test]
-async fn sing_and_vocode_are_refused_not_silently_dropped() {
-    let (t, admin) = setup().await;
-    for options in [
-        json!({ "sing": true }),
-        json!({ "sing": false }),
-        json!({ "vocode": true }),
-        json!({ "sing_key": 3, "speed": 1.1 }),
-        json!({ "sing_midi": "song.mid" }),
+async fn sing_and_vocode_run_and_produce_valid_output() {
+    let ffmpeg = std::env::var("YTP_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+    let sample_dir = tempfile::tempdir().unwrap();
+    let sample_mp4 = sample_dir.path().join("sample.mp4");
+    let ok = std::process::Command::new(&ffmpeg)
+        .args([
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=160x120:d=1.2",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:duration=1.2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-shortest",
+        ])
+        .arg(&sample_mp4)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !ok {
+        return;
+    }
+
+    struct CopySample(std::path::PathBuf);
+    impl Renderer for CopySample {
+        fn render(
+            &self,
+            job: &RenderJob,
+            _: &dyn Fn(&str, usize, usize) -> bool,
+        ) -> Result<(), RenderError> {
+            std::fs::copy(&self.0, job.out)
+                .map(|_| ())
+                .map_err(|e| RenderError::Failed(e.to_string()))
+        }
+        fn glitches(&self) -> Vec<String> {
+            Vec::new()
+        }
+        fn audio(&self) -> &dyn AudioProbe {
+            &NoAudio
+        }
+        fn check(&self) -> Result<String, String> {
+            Ok("copy-sample".into())
+        }
+    }
+
+    let t = TestApp::with_renderer(Arc::new(CopySample(sample_mp4)), |c| c.job_workers = 2).await;
+    let admin = t.setup_admin().await;
+    let bundle = make_bundle(t.dir.path(), &[]).await;
+    let r = t.install(&admin, &[("file", Some("fixture.tar.zst"), &bundle)]).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+
+    for (text, options) in [
+        ("hello world", json!({ "sing": true, "sing_key": 3, "sing_shape": 1, "seed": "s" })),
+        ("hello world", json!({ "vocode": true, "seed": "s" })),
+        ("hello{vocode} world", json!({ "seed": "s" })),
     ] {
         let r = t
             .post(
                 "/api/ytp/generate",
                 &admin,
-                json!({ "text": "hello world", "voice": "fixture", "options": options }),
+                json!({ "text": text, "voice": "fixture", "options": options }),
             )
             .await;
-        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{options}: {:?}", r.body);
-        assert_eq!(r.code(), "invalid");
-        let msg = r.body["message"].as_str().unwrap();
-        assert!(msg.contains("removed") && msg.contains("reworked"), "{msg}");
+        assert_eq!(r.status, StatusCode::OK, "{text} / {options}: {:?}", r.body);
+        let id = r.body["job_id"].as_str().unwrap();
+        let job = wait_done(&t, &admin, id).await;
+        assert_eq!(job["state"], "done", "{text} / {options}: {job}");
+        assert!(job["size_bytes"].as_u64().unwrap_or(0) > 1000, "{job}");
     }
-    // the inline effect is refused too
-    let r = t
-        .post("/api/ytp/generate", &admin, json!({ "text": "hello{vocode} world", "voice": "fixture" }))
-        .await;
-    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
-    assert!(r.body["message"].as_str().unwrap().contains("vocode"));
-
-    // everything else still goes through, and the job shows no trace of them
-    let r = t
-        .post(
-            "/api/ytp/generate",
-            &admin,
-            json!({ "text": "hello world", "voice": "fixture", "options": { "speed": 1.1, "seed": "s" } }),
-        )
-        .await;
-    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
-    let job = wait_done(&t, &admin, r.body["job_id"].as_str().unwrap()).await;
-    assert_eq!(job["state"], "done", "{job}");
-    let keys: Vec<&String> = job["options"].as_object().unwrap().keys().collect();
-    assert!(keys.iter().all(|k| !k.starts_with("sing") && *k != "vocode"), "{keys:?}");
-    assert!(job["warnings"].as_array().unwrap().is_empty(), "{job}");
 }
 
 async fn role_with_rpm(t: &TestApp, admin: &Auth, name: &str, rpm: u32) -> Auth {

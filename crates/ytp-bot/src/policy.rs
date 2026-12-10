@@ -7,11 +7,13 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// Matrix access: room ids the bot may answer in, and user ids it may answer.
+/// Matrix access: room ids the bot may answer in, user ids it may answer,
+/// and admin user ids allowed to switch voices.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MatrixAccess {
     pub rooms: HashSet<String>,
     pub users: HashSet<String>,
+    pub admins: HashSet<String>,
 }
 
 impl MatrixAccess {
@@ -34,6 +36,17 @@ impl MatrixAccess {
             return self.rooms.contains(room) || self.user_allowed(user);
         }
         self.room_allowed(room) && self.user_allowed(user)
+    }
+
+    /// Whether `user` may switch the voice when `YTP_MATRIX_ADMINS` is configured.
+    /// When `admins` is empty, anyone with permission may switch voices.
+    pub fn is_admin(&self, user: &str) -> bool {
+        if self.admins.is_empty() {
+            return true;
+        }
+        let server = user.split_once(':').map(|(_, s)| s).unwrap_or("");
+        self.admins.contains(user)
+            || (!server.is_empty() && self.admins.contains(&format!("*:{server}")))
     }
 }
 
@@ -90,6 +103,10 @@ impl BotPolicy {
         self.matrix.allowed(user, room)
     }
 
+    pub fn matrix_voice_admin(&self, user: &str) -> bool {
+        self.matrix.is_admin(user)
+    }
+
     pub fn discord_allowed(&self, user: &str, guild: Option<&str>, channel: &str) -> bool {
         self.discord.allowed(user, guild, channel)
     }
@@ -119,6 +136,7 @@ mod tests {
     fn matrix_lists() {
         let mut a = MatrixAccess::default();
         assert!(a.allowed("@me:example.org", "!room:example.org"));
+        assert!(a.is_admin("@me:example.org"));
 
         a.rooms = set(&["!allowed:example.org"]);
         assert!(a.allowed("@anyone:example.org", "!allowed:example.org"));
@@ -130,6 +148,10 @@ mod tests {
         assert!(a.allowed("@someone:trusted.example", "!other:example.org"));
         assert!(a.allowed("@anyone:example.org", "!allowed:example.org"));
         assert!(!a.allowed("@stranger:elsewhere", "!other:example.org"));
+
+        a.admins = set(&["@boss:example.org"]);
+        assert!(a.is_admin("@boss:example.org"));
+        assert!(!a.is_admin("@friend:example.org"));
     }
 
     #[test]

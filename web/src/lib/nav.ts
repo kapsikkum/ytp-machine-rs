@@ -10,12 +10,13 @@ export interface NavItem {
 
 // Labels follow the existing site: say / ytpmv / splice / corpus.
 export const NAV: NavItem[] = [
-  { href: '/', label: 'studio', anyOf: ['studio.use'] },
-  { href: '/media', label: 'media', anyOf: ['media.install'] },
-  { href: '/ytp', label: 'say', anyOf: ['generate.ytp'] },
+  { href: '/ytp', label: 'ytp', anyOf: ['generate.ytp'] },
   { href: '/ytpmv', label: 'ytpmv', anyOf: ['generate.ytpmv'] },
-  { href: '/splice', label: 'splice', anyOf: ['corpus.read'] },
+  { href: '/', label: 'studio', anyOf: ['studio.use'] },
+  { href: '/speak', label: 'synthesise', anyOf: ['generate.ytp'] },
   { href: '/editor', label: 'corpus', anyOf: ['corpus.read'] },
+  { href: '/splice', label: 'splice', anyOf: ['corpus.read'] },
+  { href: '/media', label: 'media', anyOf: ['media.install'] },
   { href: '/admin', label: 'admin', anyOf: ['users.manage', 'roles.manage', 'audit.view', 'settings.manage'] }
 ];
 

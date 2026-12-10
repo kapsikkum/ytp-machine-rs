@@ -186,11 +186,16 @@ impl Sample {
     }
 
     /// Make the sample's picture on disk, once.
-    fn ensure_video(&self, env: &Env, keep_going: &dyn Fn() -> bool) -> Result<()> {
+    pub fn ensure_video(&self, env: &Env, keep_going: &dyn Fn() -> bool) -> Result<()> {
         if self.mp4.is_file() {
             return Ok(());
         }
         render_segments(env, &self.segments, &self.mp4, keep_going)
+    }
+
+    /// Path to the cached sample MP4 clip on disk.
+    pub fn mp4_path(&self) -> &Path {
+        &self.mp4
     }
 
     /// The picture at `w`x`h`, one frame per 1/FPS s from the trimmed start.
@@ -209,6 +214,83 @@ impl Sample {
         self.ensure_video(env, keep_going)?;
         decode_video(env.ffmpeg, &self.mp4, self.offset, self.duration(), w, h, cover, pixel_aspect, keep_going)
     }
+}
+
+/// Extract a H.264/AAC MP4 preview clip for `source_path[start..end]` to `out_mp4`
+/// (480x270 at 25 fps, faststart), written atomically via a temporary sibling file.
+pub fn extract_sample_video(source_path: &Path, start: f64, end: f64, out_mp4: &Path) -> Result<()> {
+    let ffmpeg = std::env::var("YTP_FFMPEG")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    extract_sample_video_with(&ffmpeg, source_path, start, end, out_mp4)
+}
+
+/// Like [`extract_sample_video`], using the explicit `ffmpeg` binary path.
+pub fn extract_sample_video_with(
+    ffmpeg: &Path,
+    source_path: &Path,
+    start: f64,
+    end: f64,
+    out_mp4: &Path,
+) -> Result<()> {
+    if !start.is_finite() || !end.is_finite() {
+        return msg("sample video timestamps must be finite");
+    }
+    let start = start.max(0.0);
+    let duration = end - start;
+    if duration <= 0.0 {
+        return msg("sample video range must have end > start");
+    }
+    if let Some(dir) = out_mp4.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| Error::Internal(e.to_string()))?;
+    }
+    let unique = rand_u64();
+    let tmp = out_mp4.with_extension(format!("{unique:x}.tmp.mp4"));
+    let mut cmd = std::process::Command::new(ffmpeg);
+    cmd.args(["-y", "-v", "error", "-nostdin", "-threads", "2", "-filter_threads", "2"])
+        .args(["-ss", &format!("{start:.4}"), "-t", &format!("{duration:.4}")])
+        .arg("-i")
+        .arg(source_path)
+        .args([
+            "-vf",
+            "scale=480:270:force_original_aspect_ratio=decrease,pad=480:270:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=25",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "23",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-ar",
+            &SR.to_string(),
+            "-ac",
+            "2",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&tmp);
+    let out = ytp_media::proc::run(&mut cmd, std::time::Duration::from_secs(60), &|| true).map_err(|e| match e {
+        ytp_media::proc::RunError::Cancelled => Error::Cancelled,
+        ytp_media::proc::RunError::Timeout => Error::Msg("ffmpeg took too long".into()),
+        ytp_media::proc::RunError::Spawn(e) => Error::Internal(format!("cannot run {}: {e}", ffmpeg.display())),
+    });
+    let res = match out {
+        Ok(o) if o.success => std::fs::rename(&tmp, out_mp4).map_err(|e| Error::Internal(e.to_string())),
+        Ok(o) => Err(Error::Msg(format!(
+            "FFmpeg failed: {}",
+            ytp_media::proc::trim_stderr(&o.stderr, 400)
+        ))),
+        Err(e) => Err(e),
+    };
+    let _ = std::fs::remove_file(&tmp);
+    res
 }
 
 /// Encode `segments` to `out` through the renderer, written aside and moved
@@ -540,3 +622,37 @@ impl Bank {
 
 /// Banks by corpus name.
 pub type Banks = HashMap<String, Arc<Bank>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn extract_sample_video_validates_range_and_cuts_mp4() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.mp4");
+        let out = dir.path().join("sub").join("clip.mp4");
+        assert!(extract_sample_video(&src, 1.0, 1.0, &out).is_err());
+        assert!(extract_sample_video(&src, f64::NAN, 1.0, &out).is_err());
+
+        if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let ok = Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:d=2",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:d=2",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+
+        extract_sample_video(&src, 0.25, 1.0, &out).unwrap();
+        assert!(out.is_file());
+        assert!(std::fs::metadata(&out).unwrap().len() > 1000);
+    }
+}

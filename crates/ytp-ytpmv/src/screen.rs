@@ -118,6 +118,22 @@ struct Luts {
     nes: Vec<[u8; 3]>,
     ega: Vec<[u8; 3]>,
     c64: Vec<[u8; 3]>,
+    gbc: Vec<[u8; 3]>,
+}
+
+fn gbc_lut() -> Vec<[u8; 3]> {
+    let mut out = Vec::with_capacity(32768);
+    for r in 0..32u32 {
+        for g in 0..32u32 {
+            for b in 0..32u32 {
+                let rr = (r * 26 + g * 4 + b * 2).min(960);
+                let gg = (g * 24 + b * 8).min(960);
+                let bb = (r * 6 + g * 4 + b * 22).min(960);
+                out.push([(rr * 255 / 1023) as u8, (gg * 255 / 1023) as u8, (bb * 255 / 1023) as u8]);
+            }
+        }
+    }
+    out
 }
 
 fn luts() -> &'static Luts {
@@ -132,99 +148,156 @@ fn luts() -> &'static Luts {
             nes: fixed_lut(&pal(&NES_HEX)),
             ega: fixed_lut(&pal(&EGA_HEX)),
             c64: fixed_lut(&pal(&C64_HEX)),
+            gbc: gbc_lut(),
         }
     })
 }
 
-/// Down to `w`x`h`, averaging what falls in each new pixel (averaged rather
-/// than sampled: picking one pixel out of every eight makes the edges crawl).
-fn shrink(img: &[u8], sw: usize, sh: usize, w: usize, h: usize) -> Vec<u8> {
-    if sw == w && sh == h {
-        return img.to_vec();
-    }
-    let edges = |src: usize, dst: usize| -> Vec<usize> {
-        (0..=dst).map(|i| (i as f64 * src as f64 / dst as f64) as usize).collect()
+#[inline]
+fn edge(i: usize, src: usize, dst: usize) -> usize {
+    (i as f64 * src as f64 / dst as f64) as usize
+}
+
+/// Down to `w`x`h` into `out`, averaging all 3 channels in a single pass.
+fn shrink_into(img: &[u8], sw: usize, sh: usize, w: usize, h: usize, out: &mut [u8]) {
+    let mut stack_xs = [0usize; 321];
+    let mut heap_xs = Vec::new();
+    let xs: &mut [usize] = if w < stack_xs.len() {
+        &mut stack_xs[..=w]
+    } else {
+        heap_xs.resize(w + 1, 0);
+        &mut heap_xs
     };
-    let (ys, xs) = (edges(sh, h), edges(sw, w));
-    let mut out = vec![0u8; w * h * 3];
+    for (i, slot) in xs.iter_mut().enumerate() {
+        *slot = edge(i, sw, w);
+    }
+
+    let src_stride = sw * 3;
+    let dst_stride = w * 3;
     for y in 0..h {
-        let (y0, y1) = (ys[y], ys[y + 1].max(ys[y] + 1).min(sh));
+        let y0 = edge(y, sh, h);
+        let y1 = edge(y + 1, sh, h).max(y0 + 1).min(sh);
+        let dst_row = &mut out[y * dst_stride..(y + 1) * dst_stride];
         for x in 0..w {
-            let (x0, x1) = (xs[x], xs[x + 1].max(xs[x] + 1).min(sw));
+            let x0 = xs[x];
+            let x1 = xs[x + 1].max(x0 + 1).min(sw);
             let count = ((y1 - y0) * (x1 - x0)).max(1) as u32;
-            for c in 0..3 {
-                let mut sum = 0u32;
-                for yy in y0..y1 {
-                    for xx in x0..x1 {
-                        sum += img[(yy * sw + xx) * 3 + c] as u32;
-                    }
+            let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+            for yy in y0..y1 {
+                let row = &img[yy * src_stride..];
+                for xx in x0..x1 {
+                    let p = &row[xx * 3..xx * 3 + 3];
+                    sr += p[0] as u32;
+                    sg += p[1] as u32;
+                    sb += p[2] as u32;
                 }
-                out[(y * w + x) * 3 + c] = (sum / count) as u8;
             }
+            let d = &mut dst_row[x * 3..x * 3 + 3];
+            d[0] = (sr / count) as u8;
+            d[1] = (sg / count) as u8;
+            d[2] = (sb / count) as u8;
         }
     }
-    out
+}
+
+#[inline]
+fn quantize_channels_from(src: &[u8], dst: &mut [u8], lut: &[u8; 256]) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d = lut[s as usize];
+    }
+}
+
+#[inline]
+fn quantize_channels_in_place(buf: &mut [u8], lut: &[u8; 256]) {
+    for v in buf.iter_mut() {
+        *v = lut[*v as usize];
+    }
+}
+
+#[inline]
+fn quantize_gb_from(src: &[u8], dst: &mut [u8]) {
+    for (d, p) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<3>().0.iter()) {
+        let lum = (p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000;
+        let idx = 3 - (lum / 64).min(3) as usize;
+        *d = GB_SHADES[idx];
+    }
+}
+
+#[inline]
+fn quantize_gb_in_place(buf: &mut [u8]) {
+    for p in buf.as_chunks_mut::<3>().0 {
+        let lum = (p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000;
+        let idx = 3 - (lum / 64).min(3) as usize;
+        *p = GB_SHADES[idx];
+    }
+}
+
+#[inline]
+fn rgb555_index(p: &[u8; 3]) -> usize {
+    (((p[0] >> 3) as usize) << 10) | (((p[1] >> 3) as usize) << 5) | ((p[2] >> 3) as usize)
+}
+
+#[inline]
+fn quantize_fixed_from(src: &[u8], dst: &mut [u8], table: &[[u8; 3]]) {
+    for (d, p) in dst.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<3>().0.iter()) {
+        *d = table[rgb555_index(p)];
+    }
+}
+
+#[inline]
+fn quantize_fixed_in_place(buf: &mut [u8], table: &[[u8; 3]]) {
+    for p in buf.as_chunks_mut::<3>().0 {
+        *p = table[rgb555_index(p)];
+    }
+}
+
+/// Like [`apply`], writing into a caller-owned buffer so repeated frames reuse
+/// its allocation without reallocating per frame.
+pub fn apply_into(frame: &[u8], sw: usize, sh: usize, screen: &str, out: &mut Vec<u8>) {
+    let Some((w, h)) = size_of(screen) else {
+        out.resize(frame.len(), 0);
+        out.copy_from_slice(frame);
+        return;
+    };
+    let len = w * h * 3;
+    out.resize(len, 0);
+    let l = luts();
+
+    if sw == w && sh == h && frame.len() >= len {
+        let src = &frame[..len];
+        match screen {
+            "md" => quantize_channels_from(src, out, &l.md),
+            "sms" => quantize_channels_from(src, out, &l.sms),
+            "snes" => quantize_channels_from(src, out, &l.snes),
+            "vga" => quantize_channels_from(src, out, &l.vga),
+            "gb" => quantize_gb_from(src, out),
+            "gbc" => quantize_fixed_from(src, out, &l.gbc),
+            "ega" => quantize_fixed_from(src, out, &l.ega),
+            "c64" => quantize_fixed_from(src, out, &l.c64),
+            _ => quantize_fixed_from(src, out, &l.nes),
+        }
+    } else {
+        shrink_into(frame, sw, sh, w, h, out);
+        match screen {
+            "md" => quantize_channels_in_place(out, &l.md),
+            "sms" => quantize_channels_in_place(out, &l.sms),
+            "snes" => quantize_channels_in_place(out, &l.snes),
+            "vga" => quantize_channels_in_place(out, &l.vga),
+            "gb" => quantize_gb_in_place(out),
+            "gbc" => quantize_fixed_in_place(out, &l.gbc),
+            "ega" => quantize_fixed_in_place(out, &l.ega),
+            "c64" => quantize_fixed_in_place(out, &l.c64),
+            _ => quantize_fixed_in_place(out, &l.nes),
+        }
+    }
 }
 
 /// `frame` (RGB24, `sw`x`sh`) reduced to what the named machine could show;
 /// it comes back at the machine's own size. An unknown screen passes through.
 pub fn apply(frame: &[u8], sw: usize, sh: usize, screen: &str) -> Vec<u8> {
-    let Some((w, h)) = size_of(screen) else { return frame.to_vec() };
-    let mut px = shrink(frame, sw, sh, w, h);
-    let l = luts();
-    let per_channel = |px: &mut [u8], lut: &[u8; 256]| {
-        for v in px.iter_mut() {
-            *v = lut[*v as usize];
-        }
-    };
-    let fixed = |px: &[u8], table: &[[u8; 3]]| -> Vec<u8> {
-        let mut out = Vec::with_capacity(px.len());
-        for p in px.as_chunks::<3>().0 {
-            let idx = ((p[0] >> 3) as usize) * 1024 + ((p[1] >> 3) as usize) * 32 + (p[2] >> 3) as usize;
-            out.extend_from_slice(&table[idx]);
-        }
-        out
-    };
-    match screen {
-        "md" => {
-            per_channel(&mut px, &l.md);
-            px
-        }
-        "sms" => {
-            per_channel(&mut px, &l.sms);
-            px
-        }
-        "snes" => {
-            per_channel(&mut px, &l.snes);
-            px
-        }
-        "vga" => {
-            per_channel(&mut px, &l.vga);
-            px
-        }
-        "gb" => {
-            let mut out = Vec::with_capacity(px.len());
-            for p in px.as_chunks::<3>().0 {
-                let lum = (p[0] as i32 * 299 + p[1] as i32 * 587 + p[2] as i32 * 114) / 1000;
-                out.extend_from_slice(&GB_SHADES[(3 - (lum / 64).clamp(0, 3)) as usize]);
-            }
-            out
-        }
-        "gbc" => {
-            let mut out = Vec::with_capacity(px.len());
-            for p in px.as_chunks::<3>().0 {
-                let (r, g, b) = ((p[0] >> 3) as i32, (p[1] >> 3) as i32, (p[2] >> 3) as i32);
-                let rr = (r * 26 + g * 4 + b * 2).min(960);
-                let gg = (g * 24 + b * 8).min(960);
-                let bb = (r * 6 + g * 4 + b * 22).min(960);
-                out.extend_from_slice(&[(rr * 255 / 1023) as u8, (gg * 255 / 1023) as u8, (bb * 255 / 1023) as u8]);
-            }
-            out
-        }
-        "ega" => fixed(&px, &l.ega),
-        "c64" => fixed(&px, &l.c64),
-        _ => fixed(&px, &l.nes),
-    }
+    let mut out = Vec::new();
+    apply_into(frame, sw, sh, screen, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -261,5 +334,15 @@ mod tests {
         let frame: Vec<u8> = (0..256 * 240).flat_map(|i| [(i % 251) as u8, (i % 13 * 19) as u8, (i % 7 * 36) as u8]).collect();
         let out = apply(&frame, 256, 240, "nes");
         assert!(out.as_chunks::<3>().0.iter().all(|p| pal.contains(p)));
+    }
+
+    #[test]
+    fn apply_into_matches_and_reuses_buffer_across_screens() {
+        let frame: Vec<u8> = (0..320 * 240).flat_map(|i| [(i % 251) as u8, (i * 7 % 255) as u8, (i * 13 % 255) as u8]).collect();
+        let mut buf = Vec::new();
+        for screen in ["md", "sms", "snes", "vga", "gb", "gbc", "ega", "c64", "nes"] {
+            apply_into(&frame, 320, 240, screen, &mut buf);
+            assert_eq!(buf, apply(&frame, 320, 240, screen), "{screen}");
+        }
     }
 }

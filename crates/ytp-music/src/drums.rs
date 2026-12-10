@@ -21,12 +21,15 @@ fn frames_env(x: &[f32]) -> Vec<f32> {
         return vec![0.0];
     }
     let n = (x.len() / hop).max(1);
-    (0..n)
-        .map(|i| {
-            let sq: Vec<f32> = x[i * hop..(i + 1) * hop].iter().map(|v| v * v).collect();
-            (np::sum_f32(&sq) / hop as f32).sqrt()
-        })
-        .collect()
+    let mut out = Vec::with_capacity(n);
+    let mut sq = vec![0.0f32; hop];
+    for i in 0..n {
+        for (dst, &v) in sq.iter_mut().zip(&x[i * hop..(i + 1) * hop]) {
+            *dst = v * v;
+        }
+        out.push((np::sum_f32(&sq) / hop as f32).sqrt());
+    }
+    out
 }
 
 /// Where the word starts: the first moment it reaches a tenth of its peak.
@@ -50,15 +53,27 @@ pub fn hiss_profile(x: &[f32]) -> (Vec<f64>, Vec<f64>) {
     let hop = hop();
     let hann = np::hanning(w);
     let freqs = np::rfftfreq(w, 1.0 / SR as f64);
-    let mut share = Vec::new();
-    let mut level = Vec::new();
+    let hi_start = freqs.partition_point(|f| *f < 4000.0);
+    let n_frames = (x.len() - w).div_ceil(hop);
+    let mut share = Vec::with_capacity(n_frames);
+    let mut level = Vec::with_capacity(n_frames);
+
+    let mut fft = np::FftScratch::new(w);
+    let spec_len = fft.spec_len();
+    let mut spec = vec![C64::new(0.0, 0.0); spec_len];
+    let mut pwr = vec![0.0f64; spec_len];
+
     let mut start = 0usize;
     while start < x.len() - w {
-        let frame: Vec<f64> = (0..w).map(|j| x[start + j] as f64 * hann[j]).collect();
-        let spec: Vec<f64> = np::rfft(&frame, w).iter().map(|c| c.norm()).map(|m| m.powf(2.0)).collect();
-        let total = np::sum_f64(&spec) + 1e-12;
-        let hi: Vec<f64> = spec.iter().zip(freqs.iter()).filter(|(_, f)| **f >= 4000.0).map(|(s, _)| *s).collect();
-        share.push(np::sum_f64(&hi) / total);
+        for (dst, (&sample, &win)) in fft.real_buf.iter_mut().zip(x[start..start + w].iter().zip(hann.iter())) {
+            *dst = sample as f64 * win;
+        }
+        fft.rfft_from_buf(&mut spec);
+        for (dst, c) in pwr.iter_mut().zip(spec.iter()) {
+            *dst = c.norm().powf(2.0);
+        }
+        let total = np::sum_f64(&pwr) + 1e-12;
+        share.push(np::sum_f64(&pwr[hi_start..]) / total);
         level.push(total.sqrt());
         start += hop;
     }
@@ -98,9 +113,16 @@ fn filter(y: &[f32], lo: Option<f64>, hi: Option<f64>, shelf: Option<(f64, f64)>
         return y.to_vec();
     }
     let n = util::pow2_ceil(y.len() * 2);
-    let mut spec = np::rfft_f32(y, n);
-    let f = np::rfftfreq(n, 1.0 / SR as f64);
-    for (s, fr) in spec.iter_mut().zip(f.iter()) {
+    let mut fft = np::FftScratch::new(n);
+    for (dst, &v) in fft.real_buf[..y.len()].iter_mut().zip(y.iter()) {
+        *dst = v as f64;
+    }
+    let spec_len = fft.spec_len();
+    let mut spec = vec![C64::new(0.0, 0.0); spec_len];
+    fft.rfft_f32_from_buf(&mut spec);
+    let df = SR as f64 / n as f64;
+    for (k, (dst, s)) in fft.spec_buf.iter_mut().zip(spec.iter()).enumerate() {
+        let fr = k as f64 * df;
         let mut h = 1.0f64;
         if let Some(hi) = hi.filter(|v| *v != 0.0) {
             h *= 1.0 / (1.0 + (fr / hi).powf(4.0));
@@ -111,9 +133,11 @@ fn filter(y: &[f32], lo: Option<f64>, hi: Option<f64>, shelf: Option<(f64, f64)>
         if let Some((corner, gain)) = shelf {
             h *= 1.0 + (gain - 1.0) / (1.0 + (fr / corner).powf(2.0));
         }
-        *s *= C64::new(h, 0.0);
+        *dst = *s * C64::new(h, 0.0);
     }
-    np::irfft(&spec, n).iter().take(y.len()).map(|v| *v as f32).collect()
+    let mut out = vec![0.0f64; n];
+    fft.irfft_from_buf(&mut out);
+    out[..y.len()].iter().map(|v| *v as f32).collect()
 }
 
 /// Round the peaks off, adding harmonics of the low end.

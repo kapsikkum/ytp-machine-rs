@@ -7,5 +7,6 @@ pub mod media;
 pub mod misc;
 pub mod projects;
 pub mod splice;
+pub mod synth;
 pub mod tokens;
 pub mod ytpmv;

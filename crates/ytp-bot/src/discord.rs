@@ -439,7 +439,7 @@ async fn run_slash(
             None => {
                 return tell(
                     ctx,
-                    "That doesn't look like a MIDI file (.mid, .midi or .kar, up to 2 MB).",
+                    "That doesn't look like a MIDI file (.mid, .midi, .kar or .smf, up to 2 MB).",
                 )
                 .await
             }

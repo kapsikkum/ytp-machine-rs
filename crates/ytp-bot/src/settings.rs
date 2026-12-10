@@ -5,6 +5,8 @@
 //! YTP_BOT_DEFAULT_ROLE    role for allowed users with no mapping (default "guest")
 //! YTP_BOT_PREFIX          command prefix when a platform names none (default "!ytp")
 //! YTP_BOT_MV_MAX_SECONDS  longest song a chat command may make (default 120)
+//! YTP_PUBLIC_URL          public base URL of the web app, for fallback links
+//!                         when a video cannot be uploaded to chat
 //!
 //! YTP_MATRIX_BOT          1/0 to force on/off (otherwise credentials decide)
 //! YTP_MATRIX_HOMESERVER   https://matrix.example.org
@@ -14,6 +16,8 @@
 //! YTP_MATRIX_ROOMS        comma-separated room ids the bot may answer in
 //! YTP_MATRIX_USERS        comma-separated user ids (the @ may be left off;
 //!                         *:example.org allows a whole server)
+//! YTP_MATRIX_ADMINS       comma-separated MXIDs allowed to switch voices
+//! YTP_MATRIX_COOLDOWN     seconds between one Matrix user's requests (default 20)
 //! YTP_MATRIX_PREFIX       default !ytp
 //! YTP_MATRIX_DEVICE_NAME  default "ytp-machine"
 //!
@@ -37,7 +41,7 @@ use std::collections::{HashMap, HashSet};
 use crate::commands::DEFAULT_PREFIX;
 use crate::policy::{BotPolicy, DiscordAccess, MatrixAccess};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MatrixSettings {
     pub homeserver: String,
     pub user: String,
@@ -47,12 +51,20 @@ pub struct MatrixSettings {
     pub prefix: String,
     pub rooms: HashSet<String>,
     pub users: HashSet<String>,
+    /// Matrix user IDs allowed to run `voice <name>`. Empty means anyone with
+    /// the app role permission may switch voices.
+    pub admins: HashSet<String>,
+    /// Seconds between heavy commands from one user (default 20).
+    pub cooldown: u64,
+    /// Public base URL of the web app for fallback links when video upload
+    /// fails or exceeds the homeserver cap.
+    pub public_url: String,
     /// Where a password login's session is kept, so a restart reuses the
     /// device. Set by the server (`<data>/matrix/session.json`).
     pub session_file: Option<std::path::PathBuf>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiscordSettings {
     pub token: String,
     pub prefix: String,
@@ -74,6 +86,7 @@ pub struct Settings {
     pub default_role: String,
     pub prefix: String,
     pub mv_max_seconds: u64,
+    pub public_url: String,
     pub matrix: Option<MatrixSettings>,
     pub discord: Option<DiscordSettings>,
 }
@@ -123,16 +136,33 @@ fn flag_or_credentials(var: &str, has_credentials: bool) -> bool {
     }
 }
 
+fn sorted_csv(items: &HashSet<String>, empty: &str) -> String {
+    if items.is_empty() {
+        return empty.to_string();
+    }
+    let mut v: Vec<&str> = items.iter().map(String::as_str).collect();
+    v.sort_unstable();
+    v.join(", ")
+}
+
 impl Settings {
     pub fn from_env() -> Self {
         let prefix = env("YTP_BOT_PREFIX").unwrap_or_else(|| DEFAULT_PREFIX.to_string());
         let default_role = env("YTP_BOT_DEFAULT_ROLE").unwrap_or_else(|| "guest".into());
+        let public_url = env("YTP_PUBLIC_URL")
+            .map(|u| u.trim_end_matches('/').to_string())
+            .unwrap_or_default();
 
         let homeserver = env("YTP_MATRIX_HOMESERVER").unwrap_or_default();
         let user = env("YTP_MATRIX_USER").unwrap_or_default();
         let password = env("YTP_MATRIX_PASSWORD").unwrap_or_default();
         let token = env("YTP_MATRIX_TOKEN").unwrap_or_default();
         let has_matrix = !homeserver.is_empty() && !user.is_empty() && (!password.is_empty() || !token.is_empty());
+        let cooldown = env("YTP_MATRIX_COOLDOWN")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.round() as u64)
+            .unwrap_or(20);
         let matrix = if flag_or_credentials("YTP_MATRIX_BOT", has_matrix) && has_matrix {
             Some(MatrixSettings {
                 homeserver: homeserver.trim_end_matches('/').to_string(),
@@ -143,6 +173,9 @@ impl Settings {
                 prefix: env("YTP_MATRIX_PREFIX").unwrap_or_else(|| prefix.clone()),
                 rooms: csv("YTP_MATRIX_ROOMS"),
                 users: matrix_users("YTP_MATRIX_USERS"),
+                admins: matrix_users("YTP_MATRIX_ADMINS"),
+                cooldown,
+                public_url: public_url.clone(),
                 session_file: None,
             })
         } else {
@@ -185,6 +218,7 @@ impl Settings {
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(120)
                 .max(1),
+            public_url,
             matrix,
             discord,
         }
@@ -200,6 +234,7 @@ impl Settings {
             matrix: self.matrix.as_ref().map(|m| MatrixAccess {
                 rooms: m.rooms.clone(),
                 users: m.users.clone(),
+                admins: m.admins.clone(),
             }).unwrap_or_default(),
             discord: self.discord.as_ref().map(|d| DiscordAccess {
                 guilds: d.guilds.clone(),
@@ -208,5 +243,161 @@ impl Settings {
                 roles: d.roles.clone(),
             }).unwrap_or_default(),
         }
+    }
+
+    /// Diagnostic lines for `bot check-config`: effective configuration,
+    /// allow-lists, and any problems or warnings.
+    pub fn check_config(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "service_user   {}",
+            if self.service_user.is_empty() { "(unset)" } else { &self.service_user }
+        ));
+        lines.push(format!(
+            "default_role   {}",
+            if self.default_role.is_empty() { "(unset)" } else { &self.default_role }
+        ));
+        lines.push(format!(
+            "prefix         {}",
+            if self.prefix.is_empty() { DEFAULT_PREFIX } else { &self.prefix }
+        ));
+        lines.push(format!("mv_max_seconds {}s", self.mv_max_seconds));
+        lines.push(format!(
+            "public_url     {}",
+            if self.public_url.is_empty() { "(unset)" } else { &self.public_url }
+        ));
+        if !self.public_url.is_empty()
+            && !self.public_url.starts_with("http://")
+            && !self.public_url.starts_with("https://")
+        {
+            lines.push("problem        YTP_PUBLIC_URL must start with http:// or https://".into());
+        }
+
+        match &self.matrix {
+            Some(m) => {
+                lines.push("matrix         enabled".into());
+                lines.push(format!(
+                    "homeserver     {}",
+                    if m.homeserver.is_empty() { "(unset)" } else { &m.homeserver }
+                ));
+                lines.push(format!(
+                    "user           {}",
+                    if m.user.is_empty() { "(unset)" } else { &m.user }
+                ));
+                let has_session = m.session_file.as_ref().is_some_and(|p| p.exists());
+                let login = if !m.token.is_empty() {
+                    "token"
+                } else if !m.password.is_empty() {
+                    "password"
+                } else if has_session {
+                    "saved session"
+                } else {
+                    "(none)"
+                };
+                lines.push(format!("login          {login}"));
+                if let Some(p) = &m.session_file {
+                    lines.push(format!("session file   {}", p.display()));
+                }
+                lines.push(format!("matrix prefix  {}", m.prefix));
+                lines.push(format!("rooms          {}", sorted_csv(&m.rooms, "any")));
+                lines.push(format!("users          {}", sorted_csv(&m.users, "anyone")));
+                lines.push(format!(
+                    "admins         {}",
+                    sorted_csv(&m.admins, "anyone may switch voice")
+                ));
+                lines.push(format!("cooldown       {}s", m.cooldown));
+
+                if m.homeserver.is_empty() {
+                    lines.push("problem        YTP_MATRIX_HOMESERVER is not set".into());
+                } else if !m.homeserver.starts_with("http://") && !m.homeserver.starts_with("https://") {
+                    lines.push("problem        YTP_MATRIX_HOMESERVER must start with http:// or https://".into());
+                }
+                if m.user.is_empty() {
+                    lines.push("problem        YTP_MATRIX_USER is not set".into());
+                } else if !m.user.starts_with('@') {
+                    lines.push("warning        YTP_MATRIX_USER should look like @user:server".into());
+                }
+                if m.password.is_empty() && m.token.is_empty() && !has_session {
+                    lines.push("problem        need YTP_MATRIX_PASSWORD or YTP_MATRIX_TOKEN (no saved session)".into());
+                }
+                if m.rooms.is_empty() && m.users.is_empty() {
+                    lines.push("warning        no YTP_MATRIX_ROOMS or YTP_MATRIX_USERS allow-list; answering anyone".into());
+                }
+            }
+            None => lines.push("matrix         disabled".into()),
+        }
+
+        match &self.discord {
+            Some(d) => {
+                lines.push("discord        enabled".into());
+                lines.push(format!("discord prefix {}", d.prefix));
+                lines.push(format!("prefix cmds    {}", d.prefix_commands));
+                lines.push(format!("message intent {}", d.message_content));
+                lines.push(format!("guilds         {}", sorted_csv(&d.guilds, "any")));
+                lines.push(format!("channels       {}", sorted_csv(&d.channels, "any")));
+                lines.push(format!("discord users  {}", sorted_csv(&d.users, "anyone")));
+                let mut roles: Vec<String> = d.roles.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                roles.sort();
+                lines.push(format!(
+                    "role mappings  {}",
+                    if roles.is_empty() { "(none)".into() } else { roles.join(", ") }
+                ));
+                if d.token.is_empty() {
+                    lines.push("problem        YTP_DISCORD_TOKEN is not set".into());
+                }
+                if d.guilds.is_empty() && d.channels.is_empty() && d.users.is_empty() {
+                    lines.push("warning        no Discord allow-list set; answering anyone who can see the bot".into());
+                }
+            }
+            None => lines.push("discord        disabled".into()),
+        }
+
+        if !self.any_enabled() {
+            lines.push("warning        no chat bots enabled (neither Matrix nor Discord configured)".into());
+        }
+        lines
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_config_reports_disabled_and_matrix_fields() {
+        let empty = Settings::default();
+        let report = empty.check_config();
+        assert!(report.iter().any(|l| l.contains("matrix") && l.contains("disabled")));
+        assert!(report.iter().any(|l| l.contains("discord") && l.contains("disabled")));
+        assert!(report.iter().any(|l| l.contains("no chat bots enabled")));
+
+        let mut s = Settings {
+            service_user: "bot".into(),
+            default_role: "guest".into(),
+            prefix: "!ytp".into(),
+            mv_max_seconds: 120,
+            public_url: "https://ytp.example.org".into(),
+            matrix: Some(MatrixSettings {
+                homeserver: "https://matrix.example.org".into(),
+                user: "@ytp:example.org".into(),
+                token: "secret".into(),
+                device_name: "ytp-machine".into(),
+                prefix: "!ytp".into(),
+                admins: ["@alice:example.org".into()].into_iter().collect(),
+                cooldown: 15,
+                public_url: "https://ytp.example.org".into(),
+                ..Default::default()
+            }),
+            discord: None,
+        };
+        let report = s.check_config();
+        assert!(report.iter().any(|l| l.contains("public_url") && l.contains("https://ytp.example.org")));
+        assert!(report.iter().any(|l| l.contains("admins") && l.contains("@alice:example.org")));
+        assert!(report.iter().any(|l| l.contains("cooldown") && l.contains("15s")));
+        assert!(!report.iter().any(|l| l.starts_with("problem")));
+
+        s.public_url = "not-a-url".into();
+        let report = s.check_config();
+        assert!(report.iter().any(|l| l.starts_with("problem") && l.contains("YTP_PUBLIC_URL")));
     }
 }

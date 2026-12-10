@@ -44,11 +44,30 @@ pub trait ChatTransport: Send + Sync {
     /// Send a notice; the returned id can be passed to [`Self::edit`].
     async fn send(&self, room: &str, text: &str, reply_to: Option<&str>) -> BotResult<String>;
 
+    /// Send a notice with an HTML formatted body (`org.matrix.custom.html`).
+    /// Transports that do not support formatted HTML fall back to plain [`Self::send`].
+    async fn send_html(
+        &self,
+        room: &str,
+        text: &str,
+        html: &str,
+        reply_to: Option<&str>,
+    ) -> BotResult<String> {
+        let _ = html;
+        self.send(room, text, reply_to).await
+    }
+
     /// Replace the text of a message sent with [`Self::send`].
     async fn edit(&self, room: &str, message_id: &str, text: &str) -> BotResult<()>;
 
     /// Acknowledge a command with an emoji; failures are not worth reporting.
     async fn react(&self, room: &str, message_id: &str, key: &str);
+
+    /// Look up a MIDI attachment from a replied-to event ID when it is not
+    /// already in memory (e.g. posted before the bot restarted).
+    async fn lookup_midi(&self, _room: &str, _event_id: &str) -> Option<MidiRef> {
+        None
+    }
 
     /// Fetch the bytes of a remembered MIDI attachment.
     async fn fetch_midi(&self, midi: &MidiRef) -> BotResult<MidiFile>;
@@ -61,4 +80,18 @@ pub trait ChatTransport: Send + Sync {
         caption: &str,
         reply_to: Option<&str>,
     ) -> BotResult<()>;
+
+    /// Upload a finished video, carrying the job ID so transports with
+    /// `YTP_PUBLIC_URL` can post a fallback link if upload fails or exceeds limits.
+    async fn send_video_for_job(
+        &self,
+        room: &str,
+        file: &EncodedFile,
+        caption: &str,
+        reply_to: Option<&str>,
+        job_id: &str,
+    ) -> BotResult<()> {
+        let _ = job_id;
+        self.send_video(room, file, caption, reply_to).await
+    }
 }

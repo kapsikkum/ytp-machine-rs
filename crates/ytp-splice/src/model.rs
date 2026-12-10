@@ -100,6 +100,8 @@ pub struct Segment {
     pub src_start: Option<f64>,
     pub src_end: Option<f64>,
     pub cut: bool,
+    pub note: Option<ytp_text::Note>,
+    pub vocode: bool,
 }
 
 impl Segment {
@@ -141,6 +143,8 @@ pub struct TokenReport {
     pub stretched: Option<String>,
     pub voice: Option<String>,
     pub shown: Option<String>,
+    pub note: Option<ytp_text::Note>,
+    pub vocode: bool,
 }
 
 impl TokenReport {
@@ -162,6 +166,12 @@ impl TokenReport {
         }
         if let Some(s) = &self.shown {
             m.insert("shown".into(), json!(s));
+        }
+        if let Some(n) = &self.note {
+            m.insert("note".into(), n.to_json());
+        }
+        if self.vocode {
+            m.insert("vocode".into(), json!(true));
         }
         Value::Object(m)
     }

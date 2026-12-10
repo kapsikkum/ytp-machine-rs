@@ -5,6 +5,10 @@
 //! The previews are synchronous and in-process: they answer with the WAV
 //! itself (`audio/wav`), with what happened in the `X-Ytpmv-Info` header.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use axum::body::{Body, Bytes};
 use axum::extract::{Multipart, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -28,6 +32,13 @@ use crate::ytpmv::{api_error, ascii_json, MAX_MIDI_BYTES};
 use crate::AppState;
 
 const MAX_PARTS: usize = 256;
+
+fn corpus_recommend_lock(corpus: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    g.entry(corpus.to_string()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+}
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> ytp_core::Result<T> + Send + 'static) -> ApiResult<T> {
     match tokio::task::spawn_blocking(f).await {
@@ -137,7 +148,11 @@ pub(crate) async fn describe_for(st: &AppState, owner: i64, id: &str, voice: Opt
         let bank = corpus.as_deref().and_then(|c| banks.get(c));
         let (recs, noises, units, name) = match bank {
             Some(b) => {
-                let recs = recommend(&song, b, &env, &st2.ytpmv.store, &|_, _, _| true).map_err(api_error)?;
+                let recs = {
+                    let lock = corpus_recommend_lock(&b.name);
+                    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    recommend(&song, b, &env, &st2.ytpmv.store, &|_, _, _| true).map_err(api_error)?
+                };
                 let mut units: Vec<(String, usize)> = b.units().iter().map(|(k, v)| (k.clone(), v.len())).collect();
                 units.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
                 (recs, b.noises(), units, b.name.clone())
@@ -258,7 +273,11 @@ pub async fn part_voice(
         let bank = &banks[&corpus];
         let mut one = (*song).clone();
         one.parts = vec![part.clone()];
-        let recs = recommend(&one, bank, &env, &st2.ytpmv.store, &|_, _, _| true).map_err(api_error)?;
+        let recs = {
+            let lock = corpus_recommend_lock(&bank.name);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            recommend(&one, bank, &env, &st2.ytpmv.store, &|_, _, _| true).map_err(api_error)?
+        };
         let rec = recs.into_iter().next().map(|(_, r)| r).unwrap_or_else(|| ytp_ytpmv::recommend::Rec::empty(&part));
         let mut units: Vec<(String, usize)> = bank.units().iter().map(|(k, v)| (k.clone(), v.len())).collect();
         units.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
@@ -307,6 +326,43 @@ pub async fn sample_audio(State(st): State<AppState>, _me: CurrentUser, ApiJson(
     Ok(wav_response(bytes, &s.describe()))
 }
 
+/// Short MP4 clip preview for a YTPMV sample.
+pub async fn sample_video(State(st): State<AppState>, _me: CurrentUser, ApiJson(body): ApiJson<Value>) -> ApiResult<Response> {
+    let s = build_sample(&st, &body).await?;
+    let info = s.describe();
+    let st2 = st.clone();
+    let bytes = blocking(move || {
+        let env = st2.ytpmv.env(&st2);
+        s.ensure_video(&env, &|| true).map_err(api_error)?;
+        let start = s.offset.max(0.0);
+        let end = start + s.duration().max(0.05);
+        let tmp_dir = st2.config.data_dir.join("tmp");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let out_mp4 = tmp_dir.join(format!(
+            "ytpmv-sample-{}-{:016x}.mp4",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let res = ytp_ytpmv::extract_sample_video_with(env.ffmpeg, s.mp4_path(), start, end, &out_mp4)
+            .map_err(api_error);
+        let data = match res {
+            Ok(()) => std::fs::read(&out_mp4).map_err(Error::from),
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_file(&out_mp4);
+        data
+    })
+    .await?;
+    let mut res = (StatusCode::OK, bytes).into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if let Ok(v) = HeaderValue::from_str(&ascii_json(&info)) {
+        h.insert("x-ytpmv-info", v);
+    }
+    Ok(res)
+}
+
 // ── Previews ─────────────────────────────────────────────────────────────────
 
 /// A few seconds of one part, sung as it will be in the render (audio only).
@@ -316,7 +372,7 @@ pub async fn preview(State(st): State<AppState>, me: CurrentUser, ApiJson(body):
     let part = body.get("part").filter(|p| p.is_object()).cloned().ok_or_else(|| Error::invalid("`part` is required"))?;
     let seconds = body.get("seconds").and_then(Value::as_f64).unwrap_or(6.0).clamp(1.0, 15.0);
     let synth = truthy(body.get("synth"));
-    let mut o = json!({ "synth": synth });
+    let mut o = json!({ "synth": synth, "jitter": true });
     if let Some(c) = body.get("chip") {
         o["chip"] = c.clone();
     }
@@ -351,13 +407,23 @@ pub async fn preview(State(st): State<AppState>, me: CurrentUser, ApiJson(body):
     Ok(wav_response(bytes, &info))
 }
 
-/// Play a selection (or the rest of the song) through the video render's mixer,
-/// without the picture. The answer is the WAV.
-pub async fn preview_mix(State(st): State<AppState>, me: CurrentUser, ApiJson(body): ApiJson<Value>) -> ApiResult<Response> {
-    let id = str_field(&body, "midi_id")?.to_string();
-    let song = song_of(&st, &me, &id).await?;
-    let mut parts = parts_field(&body)?;
-    let options = options_field(&body)?;
+struct PreviewMixSetup {
+    song: Arc<Song>,
+    parts: Vec<Value>,
+    opts: Options,
+    default_corpus: String,
+    banks: Banks,
+    audition: Option<(String, Vec<u8>)>,
+    start: f64,
+    seconds: Option<f64>,
+    keyboard: Option<usize>,
+}
+
+async fn prepare_preview_mix(st: &AppState, me: &CurrentUser, body: &Value) -> ApiResult<PreviewMixSetup> {
+    let id = str_field(body, "midi_id")?.to_string();
+    let song = song_of(st, me, &id).await?;
+    let mut parts = parts_field(body)?;
+    let options = options_field(body)?;
     let speed = options.get("speed").and_then(Value::as_f64).unwrap_or(1.0).clamp(0.25, 4.0);
     let mut start = body.get("start").and_then(Value::as_f64).filter(|s| s.is_finite()).unwrap_or(0.0).clamp(0.0, MAX_SECONDS);
     let part_id = body.get("part_id").and_then(Value::as_str).map(str::to_string);
@@ -409,26 +475,63 @@ pub async fn preview_mix(State(st): State<AppState>, me: CurrentUser, ApiJson(bo
     };
     let opts = mix::preview_options(&options, seconds, keyboard);
 
-    let corpus = default_voice(&st, body.get("voice").and_then(Value::as_str)).await?;
+    let corpus = default_voice(st, body.get("voice").and_then(Value::as_str)).await?;
     if corpus.is_none() && !opts.synth {
         return Err(Error::invalid("no corpus is installed").into());
     }
-    let default = corpus.unwrap_or_default();
-    let banks = if opts.synth { Banks::new() } else { load_banks(&st, &mix::corpora_of(&parts, &default)).await? };
+    let default_corpus = corpus.unwrap_or_default();
+    let banks = if opts.synth { Banks::new() } else { load_banks(st, &mix::corpora_of(&parts, &default_corpus)).await? };
+    Ok(PreviewMixSetup { song, parts, opts, default_corpus, banks, audition, start, seconds, keyboard })
+}
+
+struct ChanStream(tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>);
+
+impl futures_util::Stream for ChanStream {
+    type Item = Result<Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+fn extract_wav_pcm(wav: &[u8]) -> &[u8] {
+    if wav.len() >= 12 && &wav[..4] == b"RIFF" && &wav[8..12] == b"WAVE" {
+        let mut pos = 12;
+        while pos + 8 <= wav.len() {
+            let id = &wav[pos..pos + 4];
+            let len = u32::from_le_bytes(wav[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            let body_start = pos + 8;
+            let body_end = (body_start + len).min(wav.len());
+            if id == b"data" {
+                return &wav[body_start..body_end];
+            }
+            pos = body_start + len + (len & 1);
+        }
+    }
+    if wav.len() > 44 { &wav[44..] } else { &[] }
+}
+
+/// Play a selection (or the rest of the song) through the video render's mixer,
+/// without the picture. The answer is the WAV.
+pub async fn preview_mix(State(st): State<AppState>, me: CurrentUser, ApiJson(body): ApiJson<Value>) -> ApiResult<Response> {
+    let setup = prepare_preview_mix(&st, &me, &body).await?;
     let st2 = st.clone();
     let (bytes, info) = blocking(move || {
         let env = st2.ytpmv.env(&st2);
         let req = Request {
-            song: &song,
-            parts: &parts,
-            options: opts,
-            default_corpus: &default,
-            banks: &banks,
+            song: &setup.song,
+            parts: &setup.parts,
+            options: setup.opts,
+            default_corpus: &setup.default_corpus,
+            banks: &setup.banks,
             env: &env,
             store: &st2.ytpmv.store,
-            audition,
+            audition: setup.audition,
             audio_only: true,
-            start_seconds: start,
+            start_seconds: setup.start,
             only_part: None,
             out_size: (ytp_ytpmv::OUT_W, ytp_ytpmv::OUT_H),
         };
@@ -443,7 +546,7 @@ pub async fn preview_mix(State(st): State<AppState>, me: CurrentUser, ApiJson(bo
             "options": prep.opts.to_json(),
             "parts": mix::playing_report(&prep),
         });
-        if let Some(k) = keyboard {
+        if let Some(k) = setup.keyboard {
             let notes = req.audition.as_ref().map(|a| a.1.clone()).unwrap_or_default();
             info["keyboard"] = Value::Array(
                 notes
@@ -458,6 +561,117 @@ pub async fn preview_mix(State(st): State<AppState>, me: CurrentUser, ApiJson(bo
     })
     .await?;
     Ok(wav_response(bytes, &info))
+}
+
+/// Stream raw 44.1 kHz stereo s16le PCM chunks as they are rendered for
+/// instant time-to-first-audio.
+pub async fn preview_stream(State(st): State<AppState>, me: CurrentUser, ApiJson(body): ApiJson<Value>) -> ApiResult<Response> {
+    let setup = prepare_preview_mix(&st, &me, &body).await?;
+    let speed = setup.opts.speed;
+    let start = setup.start;
+    let total = setup.seconds.unwrap_or_else(|| (setup.song.duration / speed - start).max(0.5)).min(MAX_SECONDS);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(3);
+    let st2 = st.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let env = st2.ytpmv.env(&st2);
+        let effective_duration = match &setup.audition {
+            Some((_, pitches)) => (pitches.len().saturating_sub(1) as f64 * 2.0 + 0.65) * speed,
+            None => setup.song.duration,
+        };
+        let song_end = (effective_duration / speed).max(0.0);
+        let mut streamed = 0.0f64;
+        let mut first = true;
+        while streamed + 1e-6 < total {
+            if tx.is_closed() {
+                break;
+            }
+            let remaining = total - streamed;
+            let chunk_len = (if first { 4.0f64 } else { 6.0f64 }).min(remaining);
+            first = false;
+            let expected_frames = (chunk_len * 44100.0).round() as usize;
+            if expected_frames == 0 {
+                break;
+            }
+            let expected_bytes = expected_frames * 4;
+            let cursor = start + streamed;
+            let pcm = if cursor >= song_end + ytp_ytpmv::TAIL {
+                vec![0u8; expected_bytes]
+            } else {
+                let (render_start, render_max, skip_frames) = if cursor < song_end {
+                    (cursor, chunk_len + 1.0, 0usize)
+                } else {
+                    let over = cursor - song_end;
+                    (song_end, over + chunk_len + 1.0, (over * 44100.0).round() as usize)
+                };
+                let mut chunk_opts = setup.opts.clone();
+                chunk_opts.balance = setup.opts.balance;
+                chunk_opts.max_seconds = render_max;
+                let req = Request {
+                    song: &setup.song,
+                    parts: &setup.parts,
+                    options: chunk_opts,
+                    default_corpus: &setup.default_corpus,
+                    banks: &setup.banks,
+                    env: &env,
+                    store: &st2.ytpmv.store,
+                    audition: setup.audition.clone(),
+                    audio_only: true,
+                    start_seconds: render_start,
+                    only_part: None,
+                    out_size: (ytp_ytpmv::OUT_W, ytp_ytpmv::OUT_H),
+                };
+                let progress = |_: &str, _: usize, _: usize| !tx.is_closed();
+                let prep = match mix::prepare(&req, &progress) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+                        break;
+                    }
+                };
+                let mixed = match mix::mix(&prep, &progress) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+                        break;
+                    }
+                };
+                let wav_bytes = mixed.wav();
+                let raw_pcm = extract_wav_pcm(&wav_bytes);
+                let skip_bytes = skip_frames * 4;
+                let mut out = Vec::with_capacity(expected_bytes);
+                if skip_bytes < raw_pcm.len() {
+                    let avail = &raw_pcm[skip_bytes..];
+                    let take = avail.len().min(expected_bytes);
+                    out.extend_from_slice(&avail[..take]);
+                }
+                if out.len() < expected_bytes {
+                    out.resize(expected_bytes, 0);
+                }
+                out
+            };
+            if tx.blocking_send(Ok(Bytes::from(pcm))).is_err() {
+                break;
+            }
+            streamed += chunk_len;
+        }
+    });
+
+    let mut res = Response::new(Body::from_stream(ChanStream(rx)));
+    *res.status_mut() = StatusCode::OK;
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert("x-sample-rate", HeaderValue::from_static("44100"));
+    h.insert("x-channels", HeaderValue::from_static("2"));
+    h.insert("x-sample-format", HeaderValue::from_static("s16le"));
+    if let Ok(v) = HeaderValue::from_str(&start.to_string()) {
+        h.insert("x-stream-from", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&total.to_string()) {
+        h.insert("x-stream-duration", v);
+    }
+    Ok(res)
 }
 
 // ── Rendering ────────────────────────────────────────────────────────────────

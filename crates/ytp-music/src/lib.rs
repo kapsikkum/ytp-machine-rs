@@ -34,6 +34,7 @@ pub mod opl;
 pub mod pitch;
 pub mod routing;
 pub mod sid;
+pub mod sing;
 pub mod sms;
 pub mod snes;
 mod snes_gauss;

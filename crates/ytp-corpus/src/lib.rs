@@ -4,6 +4,8 @@
 pub mod bundle;
 pub mod data;
 pub mod edit;
+pub mod noise;
+pub mod tone;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,9 +19,14 @@ use sqlx::{ConnectOptions, Connection};
 use ytp_core::time::{now, rfc3339};
 use ytp_core::{Error, Result};
 
-pub use bundle::{Limits, DB_NAME};
+pub use bundle::{pack_corpus, Limits, DB_NAME};
 pub use data::{ClipRow, CorpusData, ToneRow};
-pub use edit::{ClipEntry, Diagnostics, RecipeEntry, SourceSummary};
+pub use edit::{
+    ClipEntry, ClipLocation, ClipRating, Diagnostics, DownvotedClip, LowConfidenceClip,
+    NegativeMargin, RecipeEntry, SourceSummary, BOUNDARY_KINDS,
+};
+pub use noise::{FindNoisesReport, NoiseDetection, NoiseSourceReport};
+pub use tone::{MeasureToneReport, ToneCategorySummary, ToneClipInput, ToneMeasurement};
 
 const MARKER: &str = ".ytp-installed";
 

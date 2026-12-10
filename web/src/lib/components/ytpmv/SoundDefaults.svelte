@@ -1,26 +1,93 @@
 <script lang="ts">
   import { corpora } from '#lib/voice.ts';
-  import { CHIPS } from '#lib/ytpmv/model.ts';
+  import { CHIPS, CONSOLE_NAMES, soundsVoice } from '#lib/ytpmv/model.ts';
 
-  let { voice = $bindable(''), chip = $bindable('') }: { voice?: string; chip?: string } = $props();
+  let {
+    voice = $bindable(''),
+    chip = $bindable(''),
+    synth = $bindable(false),
+    chipsInfo = {},
+    onchipchange
+  }: {
+    voice?: string;
+    chip?: string;
+    synth?: boolean;
+    chipsInfo?: Record<string, string>;
+    onchipchange?: () => void;
+  } = $props();
+
+  const synthChips = CHIPS.filter((c) => c && !soundsVoice(c));
+  const voiceChips = CHIPS.filter((c) => c && soundsVoice(c));
+
+  const chipAbout = $derived(
+    chip && chipsInfo[chip]
+      ? chipsInfo[chip]
+      : 'No emulation: Auto tracks use recorded voices. Individually chosen chip instruments still play.'
+  );
+
+  function chipLabel(c: string): string {
+    const isV = soundsVoice(c);
+    const key = c.replace(/-voice$/, '');
+    const name = CONSOLE_NAMES[key] || key;
+    return `${name} · ${isV ? 'sampled voice' : 'instruments'}`;
+  }
+
+  const CHIP_ONLY = '__chip__';
+  const voiceSelectValue = $derived(synth ? CHIP_ONLY : voice);
+
+  function onVoiceSelect(val: string) {
+    if (val === CHIP_ONLY) {
+      synth = true;
+      if (!chip) chip = 'md';
+      else if (soundsVoice(chip)) chip = chip.replace(/-voice$/, '');
+    } else {
+      synth = false;
+      voice = val;
+    }
+    onchipchange?.();
+  }
 </script>
 
 <section class="card wbcard" aria-label="Song sound defaults">
   <div class="title"><b>Song sound</b><small>Used unless a track overrides</small></div>
-  <label title="The voice inherited by tracks using the song default. Individual track voices stay as chosen.">Default voice
-    <select bind:value={voice} disabled={$corpora.length === 0}>
-      {#if $corpora.length === 0}<option value="">no voices installed</option>{/if}
+
+  <label title="The voice inherited by tracks using the song default. Choose Chip instruments only to use synthesizers on every track.">
+    Default voice
+    <select
+      value={voiceSelectValue}
+      aria-label="Default voice"
+      onchange={(e) => onVoiceSelect((e.currentTarget as HTMLSelectElement).value)}
+    >
       {#each $corpora as c (c.name)}<option value={c.name}>{c.name}</option>{/each}
+      <option value={CHIP_ONLY}>Chip instruments only</option>
     </select>
   </label>
-  <label title="Choose the console for the whole song. Auto tracks follow this choice; individual instrument overrides stay as chosen.">Global chip
-    <select bind:value={chip} aria-label="Global chip">
-      {#each CHIPS as c (c)}<option value={c}>{c || 'No emulation'}</option>{/each}
+
+  <label title="Choose the console for the whole song. Auto tracks follow this choice; individual instrument overrides stay as chosen.">
+    Global chip
+    <select bind:value={chip} aria-label="Global chip" onchange={() => onchipchange?.()}>
+      <option value="">No emulation</option>
+      <optgroup label="Chip instruments">
+        {#each synthChips as c (c)}
+          <option value={c}>{chipLabel(c)}</option>
+        {/each}
+      </optgroup>
+      <optgroup label="Sampled voice through a chip">
+        {#each voiceChips as c (c)}
+          <option value={c} disabled={synth}>{chipLabel(c)}</option>
+        {/each}
+      </optgroup>
     </select>
   </label>
+
+  <span id="chip-about" class="chip-about">{chipAbout}</span>
+
   <details class="help">
     <summary>About defaults</summary>
-    <p>Tracks set to Auto follow the global chip. Choose an instrument in the selected track to override it. Voice menus let each track follow the default voice or use another installed voice.</p>
+    <p>
+      Tracks set to Auto follow the global chip. Choose an instrument in the selected track to override it.
+      Voice menus let each track follow the default voice or use another installed voice.
+    </p>
   </details>
 </section>
 
@@ -33,7 +100,8 @@
   .title b { font-size: .78rem; font-weight: 500; }
   .title small { font-size: .62rem; color: var(--muted); }
   label { display: flex; flex-direction: column; align-items: flex-start; gap: .3rem; color: var(--muted); font-size: .65rem; }
-  select { width: 220px; max-width: 100%; min-width: 0; min-height: 33px; font-size: .74rem; }
+  select { width: 240px; max-width: 100%; min-width: 0; min-height: 33px; font-size: .74rem; }
+  .chip-about { flex: 1 1 220px; color: var(--dim); font-size: .7rem; line-height: 1.5; }
   .help { font-size: .65rem; color: var(--muted); max-width: 100%; margin-left: auto; }
   .help summary { cursor: pointer; padding: .5rem 0; }
   .help[open] { flex-basis: 100%; }

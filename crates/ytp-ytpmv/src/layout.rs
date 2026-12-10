@@ -8,17 +8,9 @@ pub type Cell = (usize, usize, usize, usize);
 /// The original grid's row/column choice, with equal widescreen tiles.
 pub fn classic_grid_shape(n: usize) -> (usize, usize) {
     let n = n.max(1);
-    let mut best = (1usize, n);
-    let mut best_key = f64::INFINITY;
-    for cols in 1..=n {
-        let rows = n.div_ceil(cols);
-        let key = (cols as f64 / rows as f64).ln().abs() + 0.3 * ((cols * rows) as f64 - n as f64);
-        if key < best_key {
-            best_key = key;
-            best = (cols, rows);
-        }
-    }
-    best
+    let cols = (n as f64).sqrt().ceil() as usize;
+    let rows = n.div_ceil(cols);
+    (cols, rows)
 }
 
 fn square_rows(n: usize) -> usize {
@@ -109,9 +101,12 @@ mod tests {
 
     #[test]
     fn classic_keeps_sixteen_by_nine() {
-        let c = grid_cells(5, 1920, 1080, "classic", true);
-        assert_eq!(c.len(), 5);
-        assert!(c.iter().all(|(_, _, w, h)| w * 9 / 16 == *h || (*w as f64 / *h as f64 - 16.0 / 9.0).abs() < 0.05));
+        assert_eq!(classic_grid_shape(39), (7, 6));
+        for n in [5, 39] {
+            let c = grid_cells(n, 1920, 1080, "classic", true);
+            assert_eq!(c.len(), n);
+            assert!(c.iter().all(|(_, _, w, h)| w * 9 / 16 == *h || (*w as f64 / *h as f64 - 16.0 / 9.0).abs() < 0.05));
+        }
     }
 
     #[test]

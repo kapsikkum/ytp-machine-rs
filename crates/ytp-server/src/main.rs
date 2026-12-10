@@ -25,6 +25,17 @@ enum Cmd {
     /// Manage accounts from the command line (admin escape hatch).
     #[command(subcommand)]
     User(UserCmd),
+    /// Manage speech corpora (pack, unpack, install, diagnostics, tone, noises).
+    #[command(subcommand)]
+    Corpus(ytp_server::cli::CorpusCmd),
+    /// Render a YTPMV from a MIDI file on the command line.
+    Ytpmv(Box<ytp_server::cli::YtpmvArgs>),
+    /// MIDI utilities.
+    #[command(subcommand)]
+    Midi(ytp_server::cli::MidiCmd),
+    /// Chat bot utilities.
+    #[command(subcommand)]
+    Bot(ytp_server::cli::BotCmd),
 }
 
 #[derive(clap::Args)]
@@ -102,6 +113,10 @@ async fn main() -> anyhow::Result<()> {
     match cli.cmd {
         Cmd::Serve(a) => serve(cli.data_dir, a).await,
         Cmd::User(u) => user_cmd(cli.data_dir, u).await,
+        Cmd::Corpus(c) => ytp_server::cli::run_corpus(cli.data_dir, c).await,
+        Cmd::Ytpmv(y) => ytp_server::cli::run_ytpmv(cli.data_dir, *y).await,
+        Cmd::Midi(m) => ytp_server::cli::run_midi(m),
+        Cmd::Bot(b) => ytp_server::cli::run_bot(b),
     }
 }
 

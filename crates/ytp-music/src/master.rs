@@ -56,23 +56,30 @@ pub fn k_weight(x: &[f64], sr: u32) -> Vec<f64> {
     dsp::biquad_k_weight(x, sr)
 }
 
-fn channel(x: &[f64], channels: usize, c: usize) -> Vec<f64> {
-    if channels == 1 {
-        x.to_vec()
-    } else {
-        x.iter().skip(c).step_by(channels).copied().collect()
-    }
-}
-
 /// Mean square of *x*, k-weighted, in 400 ms blocks every 100 ms
 /// (stereo is the two channels' powers added).
 pub fn block_power(x: &[f64], channels: usize, sr: u32) -> Vec<f64> {
     let channels = channels.max(1);
     let frames = x.len() / channels;
-    block_power_by(frames, channels, sr, |i, end| {
-        let seg = &x[(i.min(frames)) * channels..end * channels];
-        (seg.len() / channels >= 64 && seg.iter().any(|v| *v != 0.0)).then(|| seg.to_vec())
-    })
+    block_power_by(
+        frames,
+        channels,
+        sr,
+        |i, end| {
+            let seg = &x[i * channels..end * channels];
+            seg.len() / channels >= 64 && seg.iter().any(|v| *v != 0.0)
+        },
+        |i, end, c, buf| {
+            let seg = &x[i * channels..end * channels];
+            buf.clear();
+            if channels == 1 {
+                buf.extend_from_slice(seg);
+            } else {
+                buf.reserve(end - i);
+                buf.extend(seg.iter().skip(c).step_by(channels).copied());
+            }
+        },
+    )
 }
 
 /// `block_power()` of a mono signal that is silent outside `stem`, which
@@ -81,56 +88,94 @@ pub fn block_power(x: &[f64], channels: usize, sr: u32) -> Vec<f64> {
 /// `block_power()` of the zero-padded signal.
 pub fn block_power_span(stem: &[f32], lo: usize, frames: usize, sr: u32) -> Vec<f64> {
     let hi = lo + stem.len();
-    block_power_by(frames, 1, sr, |i, end| {
-        let (a, b) = (i.max(lo), end.min(hi));
-        if end.saturating_sub(i) < 64 || a >= b || !stem[a - lo..b - lo].iter().any(|v| *v != 0.0) {
-            return None;
-        }
-        Some((i..end).map(|p| if p >= lo && p < hi { stem[p - lo] as f64 } else { 0.0 }).collect())
-    })
+    block_power_by(
+        frames,
+        1,
+        sr,
+        |i, end| {
+            let (a, b) = (i.max(lo), end.min(hi));
+            end.saturating_sub(i) >= 64 && a < b && stem[a - lo..b - lo].iter().any(|v| *v != 0.0)
+        },
+        |i, end, _c, buf| {
+            buf.clear();
+            buf.resize(end - i, 0.0);
+            let (a, b) = (i.max(lo), end.min(hi));
+            if b > a {
+                for (dst, &src) in buf[a - i..b - i].iter_mut().zip(&stem[a - lo..b - lo]) {
+                    *dst = src as f64;
+                }
+            }
+        },
+    )
 }
 
-/// The loop behind both: `seg(i, end)` gives the interleaved frames `i..end`,
-/// or `None` when they are silent (or too few to measure).
-fn block_power_by(frames: usize, channels: usize, sr: u32, seg: impl Fn(usize, usize) -> Option<Vec<f64>>) -> Vec<f64> {
+/// The loop behind both: `is_active(i, end)` tests whether frames `i..end` have
+/// enough non-zero samples to measure, and `fill_channel(i, end, c, buf)`
+/// writes channel `c` of `i..end` into the reusable scratch buffer `buf`.
+fn block_power_by(
+    frames: usize,
+    channels: usize,
+    sr: u32,
+    is_active: impl Fn(usize, usize) -> bool,
+    fill_channel: impl Fn(usize, usize, usize, &mut Vec<f64>),
+) -> Vec<f64> {
     let block = (0.4 * sr as f64) as usize;
     let hop = (0.1 * sr as f64) as usize;
     let step = 600 * hop;
     let mut out: Vec<f64> = Vec::new();
+    let mut chan_buf: Vec<f64> = Vec::new();
+    let mut k_tmp: Vec<f64> = Vec::new();
+    let mut y: Vec<f64> = Vec::new();
+    let mut cs: Vec<f64> = Vec::new();
+    let mut total: Vec<f64> = Vec::new();
     let mut i = 0usize;
     loop {
+        let i_clamped = i.min(frames);
         let end = (i + step + block).min(frames);
-        let seg_frames = end - i.min(frames);
-        match seg(i.min(frames), end) {
-            None => out.extend(std::iter::repeat_n(0.0, 1usize.max(step.min(seg_frames) / hop))),
-            Some(seg) => {
-                let mut total: Option<Vec<f64>> = None;
-                for c in 0..channels {
-                    let mut y = k_weight(&channel(&seg, channels, c), sr);
-                    if y.len() < block {
-                        y.resize(block, 0.0);
-                    }
-                    let mut cs = Vec::with_capacity(y.len() + 1);
-                    cs.push(0.0f64);
-                    let mut run = 0.0f64;
-                    for v in &y {
-                        run += v * v;
-                        cs.push(run);
-                    }
-                    let limit = step.min(y.len() + 1 - block);
-                    let mut pw = Vec::new();
+        let seg_frames = end - i_clamped;
+        if !is_active(i_clamped, end) {
+            out.extend(std::iter::repeat_n(0.0, 1usize.max(step.min(seg_frames) / hop)));
+        } else {
+            total.clear();
+            for c in 0..channels {
+                fill_channel(i_clamped, end, c, &mut chan_buf);
+                if chan_buf.len() < 64 {
+                    y.clear();
+                    y.extend_from_slice(&chan_buf);
+                } else {
+                    dsp::biquad_k_weight_into(&chan_buf, sr, &mut k_tmp, &mut y);
+                }
+                if y.len() < block {
+                    y.resize(block, 0.0);
+                }
+                cs.clear();
+                cs.reserve(y.len() + 1);
+                cs.push(0.0f64);
+                let mut run = 0.0f64;
+                for v in &y {
+                    run += v * v;
+                    cs.push(run);
+                }
+                let limit = step.min(y.len() + 1 - block);
+                let n_pw = if limit == 0 { 0 } else { limit.div_ceil(hop) };
+                if c == 0 {
+                    total.reserve(n_pw);
                     let mut s = 0usize;
                     while s < limit {
-                        pw.push((cs[s + block] - cs[s]) / block as f64);
+                        total.push((cs[s + block] - cs[s]) / block as f64);
                         s += hop;
                     }
-                    total = Some(match total {
-                        None => pw,
-                        Some(t) => t.iter().zip(pw.iter()).map(|(a, b)| a + b).collect(),
-                    });
+                } else {
+                    let mut s = 0usize;
+                    let mut idx = 0usize;
+                    while s < limit {
+                        total[idx] += (cs[s + block] - cs[s]) / block as f64;
+                        s += hop;
+                        idx += 1;
+                    }
                 }
-                out.extend(total.unwrap_or_default());
             }
+            out.extend_from_slice(&total);
         }
         i += step;
         if i >= frames.max(1) {
@@ -324,22 +369,31 @@ pub fn limit(mix: &mut [f64], channels: usize, ceiling: f64, sr: u32) {
         return;
     }
     let nb = n.div_ceil(blk);
-    let mut peak = vec![0.0f64; nb];
+    let mut gain0 = vec![0.0f64; nb];
     for (i, frame) in mix.chunks_exact(channels).enumerate() {
         let m = frame.iter().fold(0.0f64, |a, v| a.max(v.abs()));
         let b = i / blk;
-        if m > peak[b] {
-            peak[b] = m;
+        if m > gain0[b] {
+            gain0[b] = m;
         }
     }
-    let gain0: Vec<f64> = peak.iter().map(|p| (ceiling / p.max(1e-12)).min(1.0)).collect();
-    if gain0.iter().cloned().fold(f64::INFINITY, f64::min) >= 1.0 {
+    let mut min_gain = f64::INFINITY;
+    for p in &mut gain0 {
+        *p = (ceiling / p.max(1e-12)).min(1.0);
+        if *p < min_gain {
+            min_gain = *p;
+        }
+    }
+    if min_gain >= 1.0 {
         return;
     }
     let look = (np::round_i64(LOOKAHEAD * 1000.0)).max(1) as usize;
-    let padded: Vec<f64> = (0..nb + 2 * look).map(|i| gain0[i.saturating_sub(look).min(nb - 1)]).collect();
     let mut g: Vec<f64> = (0..nb)
-        .map(|i| padded[i..i + 2 * look + 1].iter().cloned().fold(f64::INFINITY, f64::min))
+        .map(|i| {
+            let lo = i.saturating_sub(look);
+            let hi = (i + look).min(nb - 1);
+            gain0[lo..=hi].iter().cloned().fold(f64::INFINITY, f64::min)
+        })
         .collect();
     let rel = (-1.0 / (RELEASE * 1000.0)).exp();
     for i in 1..nb {
@@ -348,10 +402,34 @@ pub fn limit(mix: &mut [f64], channels: usize, ceiling: f64, sr: u32) {
             g[i] = up;
         }
     }
-    let centres: Vec<f64> = (0..nb).map(|i| (i as f64 + 0.5) * blk as f64).collect();
-    let xs: Vec<f64> = (0..n).map(|i| i as f64).collect();
-    let gs = np::interp(&xs, &centres, &g);
-    for (frame, gv) in mix.chunks_exact_mut(channels).zip(gs.iter()) {
+    let blk_f = blk as f64;
+    let c0 = 0.5 * blk_f;
+    let clast = (nb as f64 - 0.5) * blk_f;
+    let mut j = 0usize;
+    for (i, frame) in mix.chunks_exact_mut(channels).enumerate() {
+        let xv = i as f64;
+        let gv = if xv < c0 {
+            g[0]
+        } else if xv > clast {
+            g[nb - 1]
+        } else {
+            while j + 1 < nb && (j as f64 + 1.5) * blk_f <= xv {
+                j += 1;
+            }
+            let xj = (j as f64 + 0.5) * blk_f;
+            if j == nb - 1 || xj == xv {
+                g[j]
+            } else {
+                let xj1 = (j as f64 + 1.5) * blk_f;
+                let slope = (g[j + 1] - g[j]) / (xj1 - xj);
+                let r = slope * (xv - xj) + g[j];
+                if r.is_nan() {
+                    slope * (xv - xj1) + g[j + 1]
+                } else {
+                    r
+                }
+            }
+        };
         for v in frame {
             *v *= gv;
         }

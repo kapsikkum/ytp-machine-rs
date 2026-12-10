@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { clipLabel, hasPicture, type ClipNote, type Effect, type Place, type ProjectClip } from '#lib/project.ts';
   import {
     clampMidiPitch,
@@ -23,13 +24,16 @@
     projectCorpus = '',
     captionsOn = false,
     mediaAsset = null,
+    canPasteEffects = false,
     onchange,
     onplace,
     ongenerated,
     onlabel,
     oncaption,
     onsourcespan,
-    onnote
+    onnote,
+    oncopyeffects,
+    onpasteeffects
   }: {
     clip: ProjectClip;
     editable?: boolean;
@@ -38,6 +42,7 @@
     projectCorpus?: string;
     captionsOn?: boolean;
     mediaAsset?: MediaAsset | null;
+    canPasteEffects?: boolean;
     onchange: (effects: Effect[]) => void;
     /** Sets or clears the clip's picture box; omitted = the block is read-only-ish. */
     onplace?: (place: Place | undefined) => void;
@@ -51,18 +56,25 @@
     onsourcespan?: (in_: number, out: number) => void;
     /** Sets the clip's YTPMV note pitch and velocity. */
     onnote?: (note: ClipNote) => void;
+    /** Copies the clip's current effects into a parent clipboard. */
+    oncopyeffects?: (effects: Effect[]) => void;
+    /** Pastes effects from the parent clipboard onto this clip. */
+    onpasteeffects?: () => void;
   } = $props();
 
   type Numeric = 'speed' | 'stretch' | 'pitch' | 'volume' | 'fade_in' | 'fade_out' | 'pause';
 
-  const NUMERIC: Record<Numeric, { name: string; unit: string; min: number; max: number; step: number; add: number }> = {
-    speed: { name: 'speed', unit: 'x', min: 0.1, max: 10, step: 0.05, add: 2 },
-    stretch: { name: 'stretch', unit: 'x', min: 0.1, max: 16, step: 0.05, add: 2 },
-    pitch: { name: 'pitch', unit: 'semitones', min: -48, max: 48, step: 1, add: 12 },
-    volume: { name: 'volume', unit: 'dB', min: -80, max: 40, step: 1, add: -6 },
-    fade_in: { name: 'fade in', unit: 's', min: 0, max: 60, step: 0.05, add: 0.5 },
-    fade_out: { name: 'fade out', unit: 's', min: 0, max: 60, step: 0.05, add: 0.5 },
-    pause: { name: 'pause', unit: 's', min: 0, max: 60, step: 0.05, add: 0.5 }
+  const NUMERIC: Record<
+    Numeric,
+    { name: string; unit: string; min: number; max: number; sMin: number; sMax: number; step: number; add: number; def: number }
+  > = {
+    speed: { name: 'speed', unit: 'x', min: 0.1, max: 10, sMin: 0.25, sMax: 4, step: 0.05, add: 2, def: 1 },
+    stretch: { name: 'stretch', unit: 'x', min: 0.1, max: 16, sMin: 0.25, sMax: 4, step: 0.05, add: 2, def: 1 },
+    pitch: { name: 'pitch', unit: 'semitones', min: -48, max: 48, sMin: -24, sMax: 24, step: 1, add: 12, def: 0 },
+    volume: { name: 'volume', unit: 'dB', min: -80, max: 40, sMin: -36, sMax: 24, step: 1, add: -6, def: 0 },
+    fade_in: { name: 'fade in', unit: 's', min: 0, max: 60, sMin: 0, sMax: 5, step: 0.05, add: 0.5, def: 0 },
+    fade_out: { name: 'fade out', unit: 's', min: 0, max: 60, sMin: 0, sMax: 5, step: 0.05, add: 0.5, def: 0 },
+    pause: { name: 'pause', unit: 's', min: 0, max: 60, sMin: 0, sMax: 5, step: 0.05, add: 0.5, def: 0 }
   };
 
   const GLITCHES = ['shake', 'punch', 'spin', 'rainbow', 'invert', 'strobe', 'crunch', 'fringe', 'earrape', 'wobble', 'cave'];
@@ -72,6 +84,44 @@
     { type: 'stutter', label: 'stutter' },
     { type: 'mirror', label: 'flip' },
     { type: 'subword', label: 'subword' }
+  ];
+
+  const YTP_PRESETS: { name: string; effects: Effect[] }[] = [
+    {
+      name: 'Earrape',
+      effects: [
+        { type: 'volume', db: 18 },
+        { type: 'glitch', name: 'earrape' },
+        { type: 'glitch', name: 'crunch' }
+      ]
+    },
+    {
+      name: 'Chipmunk',
+      effects: [
+        { type: 'speed', factor: 1.5 },
+        { type: 'pitch', semitones: 8 }
+      ]
+    },
+    {
+      name: 'Slow & Deep',
+      effects: [
+        { type: 'speed', factor: 0.65 },
+        { type: 'pitch', semitones: -7 }
+      ]
+    },
+    {
+      name: 'Reverse Stutter',
+      effects: [{ type: 'reverse' }, { type: 'stutter' }]
+    },
+    {
+      name: 'Chaos Glitch',
+      effects: [
+        { type: 'glitch', name: 'shake' },
+        { type: 'glitch', name: 'rainbow' },
+        { type: 'glitch', name: 'invert' },
+        { type: 'glitch', name: 'wobble' }
+      ]
+    }
   ];
 
   // Fixed boxes only: every value is a frame fraction in 0..=1 with w, h > 0,
@@ -112,6 +162,22 @@
   let pitchDraft = $state<string | number>('');
   let velDraft = $state(100);
 
+  // Local live slider drafts & debounce timers for numeric effects.
+  let sliderDrafts = $state<Record<number, number>>({});
+  const debounceTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+  // Per-clip bypassed effects so users can A/B without losing values.
+  type BypassedItem = { id: number; effect: Effect; origIndex: number };
+  let bypassed = $state<BypassedItem[]>([]);
+  let nextBypassId = 1;
+
+  function clearSliderTimers() {
+    for (const t of debounceTimers.values()) clearTimeout(t);
+    debounceTimers.clear();
+  }
+
+  onDestroy(clearSliderTimers);
+
   const hasNote = $derived(clip.note !== undefined || clip.source.type === 'synth' || trackGenerated);
   const currentNote = $derived.by<ClipNote>(() => {
     if (clip.note) return clip.note;
@@ -121,10 +187,19 @@
     return { pitch: 60, velocity: 100 };
   });
 
-  // A different clip starts with a clean warning line.
+  // A different clip starts with a clean warning line, bypass list, and slider drafts.
   $effect(() => {
     clip.id;
     warn = '';
+    bypassed = [];
+    sliderDrafts = {};
+    clearSliderTimers();
+  });
+
+  // Clear stale slider drafts when effects list changes externally.
+  $effect(() => {
+    clip.effects;
+    sliderDrafts = {};
   });
 
   // Keep clip metadata/source drafts in sync with external updates (undo, redo, split).
@@ -150,8 +225,9 @@
   });
 
   const addable = $derived.by(() => {
-    const types = new Set(clip.effects.map((e) => e.type));
-    const present = new Set(clip.effects.filter((e) => e.type === 'glitch').map((e) => (e as { name: string }).name));
+    const allEffects = [...clip.effects, ...bypassed.map((b) => b.effect)];
+    const types = new Set(allEffects.map((e) => e.type));
+    const present = new Set(allEffects.filter((e) => e.type === 'glitch').map((e) => (e as { name: string }).name));
     return {
       numbers: (Object.keys(NUMERIC) as Numeric[]).filter((k) => !types.has(k)),
       flags: FLAGS.filter((f) => !types.has(f.type)),
@@ -167,7 +243,7 @@
     return Object.prototype.hasOwnProperty.call(NUMERIC, t);
   }
 
-  function numeric(e: Effect): { name: string; unit: string; min: number; max: number; step: number } | null {
+  function numeric(e: Effect) {
     return isNumeric(e.type) ? NUMERIC[e.type] : null;
   }
 
@@ -246,29 +322,61 @@
     }
   }
 
-  const accepts = (n: { min: number; max: number; unit: string }) => `${n.min} to ${n.max} ${n.unit}`;
+  function effectKey(e: Effect): string {
+    return e.type === 'glitch' ? `glitch:${e.name}` : e.type;
+  }
 
-  function edit(index: number, raw: string, el: HTMLInputElement) {
+  function commitNumeric(index: number, raw: number) {
     if (!editable) return;
     const e = clip.effects[index];
     const n = e ? numeric(e) : null;
     if (!e || !n) return;
-    const parsed = Number(raw);
-    if (raw.trim() === '' || !Number.isFinite(parsed)) {
-      warn = `${n.name} accepts ${accepts(n)}; “${raw}” is not a number, so ${fmt(value(e))} was kept.`;
-      el.value = fmt(value(e));
-      return;
-    }
-    const clamped = Math.min(n.max, Math.max(n.min, parsed));
-    warn =
-      clamped === parsed
-        ? ''
-        : `${n.name} accepts ${accepts(n)}; ${fmt(parsed)} was clamped to ${fmt(clamped)}.`;
-    if (clamped !== parsed) el.value = fmt(clamped);
+    const clamped = Math.min(n.max, Math.max(n.min, Math.round(raw * 1000) / 1000));
+    warn = '';
     if (clamped === value(e)) return;
     const next = clip.effects.slice();
     next[index] = withValue(e, clamped);
     onchange(next);
+  }
+
+  function onSliderInput(index: number, raw: string) {
+    if (!editable) return;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return;
+    sliderDrafts = { ...sliderDrafts, [index]: parsed };
+    const existing = debounceTimers.get(index);
+    if (existing) clearTimeout(existing);
+    debounceTimers.set(
+      index,
+      setTimeout(() => {
+        debounceTimers.delete(index);
+        commitNumeric(index, parsed);
+      }, 120)
+    );
+  }
+
+  function onSliderCommit(index: number, raw: string) {
+    const existing = debounceTimers.get(index);
+    if (existing) {
+      clearTimeout(existing);
+      debounceTimers.delete(index);
+    }
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) return;
+    commitNumeric(index, parsed);
+  }
+
+  function resetNumeric(index: number) {
+    const e = clip.effects[index];
+    const n = e ? numeric(e) : null;
+    if (!e || !n) return;
+    const existing = debounceTimers.get(index);
+    if (existing) {
+      clearTimeout(existing);
+      debounceTimers.delete(index);
+    }
+    sliderDrafts = { ...sliderDrafts, [index]: n.def };
+    commitNumeric(index, n.def);
   }
 
   function add(e: Effect) {
@@ -277,9 +385,54 @@
     onchange([...clip.effects, e]);
   }
 
+  function applyPreset(presetEffects: Effect[]) {
+    if (!editable) return;
+    warn = '';
+    const next = clip.effects.slice();
+    const presetKeys = new Set(presetEffects.map(effectKey));
+    bypassed = bypassed.filter((b) => !presetKeys.has(effectKey(b.effect)));
+    for (const pe of presetEffects) {
+      const k = effectKey(pe);
+      const idx = next.findIndex((e) => effectKey(e) === k);
+      if (idx >= 0) next[idx] = { ...pe };
+      else next.push({ ...pe });
+    }
+    onchange(next);
+  }
+
+  function bypassEffect(index: number) {
+    if (!editable) return;
+    const e = clip.effects[index];
+    if (!e) return;
+    warn = '';
+    clearSliderTimers();
+    bypassed = [...bypassed, { id: nextBypassId++, effect: { ...e }, origIndex: index }];
+    const next = clip.effects.slice();
+    next.splice(index, 1);
+    onchange(next);
+  }
+
+  function restoreEffect(id: number) {
+    if (!editable) return;
+    const item = bypassed.find((b) => b.id === id);
+    if (!item) return;
+    warn = '';
+    bypassed = bypassed.filter((b) => b.id !== id);
+    const next = clip.effects.slice();
+    const pos = Math.min(item.origIndex, next.length);
+    next.splice(pos, 0, item.effect);
+    onchange(next);
+  }
+
+  function removeBypassed(id: number) {
+    if (!editable) return;
+    bypassed = bypassed.filter((b) => b.id !== id);
+  }
+
   function remove(index: number) {
     if (!editable) return;
     warn = '';
+    clearSliderTimers();
     const next = clip.effects.slice();
     next.splice(index, 1);
     onchange(next);
@@ -374,9 +527,9 @@
     if (!editable || !ongenerated) return;
     const source = clip.source;
     if (source.type !== 'generated') return;
-    const value = field === 'prompt' ? raw.slice(0, 4000) : seed(raw);
-    if (value !== raw) el.value = value;
-    if (value !== source[field]) ongenerated(field, value);
+    const val = field === 'prompt' ? raw.slice(0, 4000) : seed(raw);
+    if (val !== raw) el.value = val;
+    if (val !== source[field]) ongenerated(field, val);
   }
 
   function seed(raw: string): string {
@@ -430,11 +583,45 @@
     <span class="section-label">effects</span>
     <b class="clip">{clipLabel(clip)}</b>
     <span class="count">{clip.effects.length ? `${clip.effects.length} applied` : 'none yet'}</span>
+    {#if bypassed.length}<span class="count">{bypassed.length} bypassed</span>{/if}
     {#if !editable}<span class="count">read-only</span>{/if}
+    {#if oncopyeffects || onpasteeffects}
+      <span class="fx-clip-btns">
+        {#if oncopyeffects}
+          <button
+            type="button"
+            class="fx-btn"
+            disabled={clip.effects.length === 0}
+            title="Copy this clip's effects"
+            onclick={() => oncopyeffects?.(clip.effects.map((e) => ({ ...e })))}
+          >Copy FX</button>
+        {/if}
+        {#if onpasteeffects}
+          <button
+            type="button"
+            class="fx-btn"
+            disabled={!editable || !canPasteEffects}
+            title="Paste copied effects onto this clip"
+            onclick={() => onpasteeffects?.()}
+          >Paste FX</button>
+        {/if}
+      </span>
+    {/if}
   </div>
 
   {#if warn}
     <p class="warn" role="alert">{warn}</p>
+  {/if}
+
+  {#if editable}
+    <div class="presets-bar">
+      <span class="glabel">ytp presets</span>
+      <div class="chips">
+        {#each YTP_PRESETS as p (p.name)}
+          <button type="button" class="chip preset" onclick={() => applyPreset(p.effects)}>{p.name}</button>
+        {/each}
+      </div>
+    </div>
   {/if}
 
   {#if hasNote}
@@ -465,6 +652,7 @@
                 bind:value={pitchDraft}
                 disabled={!editable || !onnote}
                 aria-label="MIDI pitch, 0 to 127"
+                onblur={commitPitch}
                 onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitPitch(); } }}
               />
             </label>
@@ -496,6 +684,7 @@
           <div class="inline-edit">
             <input type="text" maxlength="200" bind:value={labelDraft} disabled={!editable}
                    aria-label="Clip label" placeholder="optional timeline label"
+                   onblur={commitLabel}
                    onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitLabel(); } }} />
             <button type="button" disabled={!editable} onclick={commitLabel}>set</button>
             {#if clip.label}
@@ -511,6 +700,7 @@
             <div class="inline-edit">
               <input type="text" maxlength="400" bind:value={captionDraft} disabled={!editable}
                      aria-label="Clip caption" placeholder="words burned into this clip"
+                     onblur={commitCaption}
                      onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitCaption(); } }} />
               <button type="button" disabled={!editable} onclick={commitCaption}>set</button>
               {#if clip.caption?.text}
@@ -532,11 +722,13 @@
               <label>in
                 <input type="number" min="0" step="0.01" bind:value={inDraft} disabled={!editable}
                        aria-label="Source in, seconds"
+                       onblur={commitSourceSpan}
                        onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitSourceSpan(); } }} />
               </label>
               <label>out
                 <input type="number" min="0" step="0.01" bind:value={outDraft} disabled={!editable}
                        aria-label="Source out, seconds"
+                       onblur={commitSourceSpan}
                        onkeydown={(e) => { if (e.key === 'Enter') { e.preventDefault(); commitSourceSpan(); } }} />
               </label>
               <button type="button" disabled={!editable} onclick={commitSourceSpan}>set</button>
@@ -581,32 +773,88 @@
     </div>
   {/if}
 
-  {#if clip.effects.length}
+  {#if clip.effects.length || bypassed.length}
     <ul class="rows">
       {#each clip.effects as e, i (i)}
         {@const n = numeric(e)}
+        {@const cur = sliderDrafts[i] ?? value(e)}
         <li class="row">
           <span class="name">{label(e)}</span>
           {#if n}
-            <span class="value">{fmt(value(e))} <em>{n.unit}</em></span>
-            <input
-              type="number"
-              min={n.min}
-              max={n.max}
-              step={n.step}
-              value={fmt(value(e))}
-              disabled={!editable}
-              aria-label="{n.name}, {accepts(n)}"
-              onchange={(ev) => edit(i, ev.currentTarget.value, ev.currentTarget)}
-            />
+            <span class="value">{fmt(cur)} <em>{n.unit}</em></span>
+            <span class="slider-cell">
+              <input
+                type="range"
+                min={Math.min(n.sMin, cur)}
+                max={Math.max(n.sMax, cur)}
+                step={n.step}
+                value={cur}
+                disabled={!editable}
+                aria-label="{n.name}, {n.sMin} to {n.sMax} {n.unit}"
+                oninput={(ev) => onSliderInput(i, ev.currentTarget.value)}
+                onchange={(ev) => onSliderCommit(i, ev.currentTarget.value)}
+              />
+              <button
+                type="button"
+                class="reset-btn"
+                disabled={!editable || cur === n.def}
+                title="Reset {n.name} to {n.def} {n.unit}"
+                aria-label="Reset {n.name} to default"
+                onclick={() => resetNumeric(i)}
+              >↺</button>
+            </span>
           {:else}
             <span class="value flag">no parameter</span>
             <span></span>
           {/if}
           <span class="row-actions">
+            <button
+              type="button"
+              class="bypass-btn active"
+              disabled={!editable}
+              aria-pressed="false"
+              title="Bypass {label(e)}"
+              aria-label="Bypass {label(e)}"
+              onclick={() => bypassEffect(i)}
+            >⏻</button>
             <button type="button" disabled={!editable || i === 0} onclick={() => reorder(i, -1)} aria-label="Move {label(e)} up" title="Move effect up">↑</button>
             <button type="button" disabled={!editable || i === clip.effects.length - 1} onclick={() => reorder(i, 1)} aria-label="Move {label(e)} down" title="Move effect down">↓</button>
             <button type="button" class="remove" disabled={!editable} onclick={() => remove(i)} aria-label="Remove {label(e)}">remove</button>
+          </span>
+        </li>
+      {/each}
+      {#each bypassed as b (b.id)}
+        {@const n = numeric(b.effect)}
+        <li class="row bypassed">
+          <span class="name">{label(b.effect)}</span>
+          {#if n}
+            <span class="value">{fmt(value(b.effect))} <em>{n.unit}</em></span>
+            <span class="slider-cell">
+              <input
+                type="range"
+                min={Math.min(n.sMin, value(b.effect))}
+                max={Math.max(n.sMax, value(b.effect))}
+                step={n.step}
+                value={value(b.effect)}
+                disabled
+                aria-label="{n.name} (bypassed)"
+              />
+            </span>
+          {:else}
+            <span class="value flag">bypassed</span>
+            <span></span>
+          {/if}
+          <span class="row-actions">
+            <button
+              type="button"
+              class="bypass-btn"
+              disabled={!editable}
+              aria-pressed="true"
+              title="Re-enable {label(b.effect)}"
+              aria-label="Re-enable {label(b.effect)}"
+              onclick={() => restoreEffect(b.id)}
+            >⏻</button>
+            <button type="button" class="remove" disabled={!editable} onclick={() => removeBypassed(b.id)} aria-label="Remove bypassed {label(b.effect)}">remove</button>
           </span>
         </li>
       {/each}
@@ -670,22 +918,34 @@
 
 <style>
   .effects { padding: .8rem 1rem 1rem; display: flex; flex-direction: column; gap: .6rem; }
-  .head { display: flex; align-items: baseline; gap: .6rem; flex-wrap: wrap; }
+  .head { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
   .head .section-label { margin: 0; }
   .head .clip { font-size: .8rem; font-weight: 500; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40ch; }
   .head .count { color: var(--dim); font-size: .7rem; }
+  .fx-clip-btns { margin-left: auto; display: inline-flex; gap: .3rem; }
+  .fx-btn { font-size: .68rem; padding: .18rem .5rem; border-radius: 4px; }
   .warn { margin: 0; color: var(--amber); font-size: .75rem; }
 
+  .presets-bar { display: grid; grid-template-columns: 6.5rem minmax(0, 1fr); align-items: center; gap: .6rem; padding-top: .2rem; }
+  .chip.preset { border-color: var(--line-2); color: var(--yellow); }
+  .chip.preset:hover:not(:disabled) { border-color: var(--yellow); background: color-mix(in srgb, var(--yellow) 12%, transparent); }
+
   .rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
-  .row { display: grid; grid-template-columns: minmax(7rem, 12rem) minmax(7rem, auto) 6.5rem auto; align-items: center; gap: .55rem .7rem; padding: .32rem 0; border-top: 1px solid var(--line); }
+  .row { display: grid; grid-template-columns: minmax(6.5rem, 10rem) minmax(5.5rem, auto) minmax(8rem, 1fr) auto; align-items: center; gap: .5rem .7rem; padding: .35rem 0; border-top: 1px solid var(--line); }
   .row:first-child { border-top: 0; }
+  .row.bypassed { opacity: .48; }
+  .row.bypassed .name, .row.bypassed .value { text-decoration: line-through; }
   .name { color: var(--muted); font-size: .74rem; }
   .value { color: var(--text); font-size: .76rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .value em { color: var(--dim); font-style: normal; font-size: .7rem; }
   .value.flag { color: var(--dim); }
-  .row input { width: 100%; padding: .2rem .45rem; font-size: .76rem; text-align: right; }
+  .slider-cell { display: inline-flex; align-items: center; gap: .35rem; min-width: 0; }
+  .slider-cell input[type='range'] { flex: 1; min-width: 5.5rem; accent-color: var(--yellow); cursor: pointer; }
+  .reset-btn { font-size: .7rem; padding: .12rem .35rem; min-width: 22px; color: var(--muted); }
   .row-actions { display: inline-flex; align-items: center; gap: .25rem; justify-self: end; }
   .row-actions button { font-size: .7rem; padding: .18rem .45rem; }
+  .bypass-btn { color: var(--dim); }
+  .bypass-btn.active { color: var(--green); border-color: var(--green); }
   .empty { margin: 0; color: var(--dim); font-size: .76rem; }
 
   .inline-edit { display: flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
@@ -717,7 +977,7 @@
 
   @media (max-width: 650px) {
     .row { grid-template-columns: minmax(0, 1fr) auto; }
-    .row input { grid-column: 2; width: 6.5rem; }
-    .group { grid-template-columns: minmax(0, 1fr); }
+    .slider-cell { grid-column: 1 / -1; }
+    .group, .presets-bar { grid-template-columns: minmax(0, 1fr); }
   }
 </style>

@@ -402,7 +402,7 @@ impl Options {
         if synth {
             chip = Some(ytp_music::routing::synth_chip(chip.as_deref()));
         }
-        let layout = get("layout").and_then(Value::as_str).filter(|l| GRID_LAYOUTS.contains(l)).unwrap_or("balanced");
+        let layout = get("layout").and_then(Value::as_str).filter(|l| GRID_LAYOUTS.contains(l)).unwrap_or("classic");
         Options {
             max_seconds: num_f(get("max_seconds"), cap, 1.0, cap),
             speed: num_f(get("speed"), 1.0, 0.25, 4.0),
