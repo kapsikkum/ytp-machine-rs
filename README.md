@@ -28,8 +28,22 @@ Requires `ffmpeg` on `PATH` (tested with 8.0.1) or configured via `--ffmpeg <pat
   - **Corpus Editor (`/editor`)**: `.tar.zst` corpus bundles, tone measurement, noise clip detection, pronunciation overrides, and clip cache management.
   - **Splice Editor (`/splice`)**: Saved splice recipes and phoneme-level clip tuning.
   - **Media Library (`/media`)**: Per-user media uploads (up to 200 MB; video/audio/still allow-list).
-  - **Admin (`/admin`)**: Multi-user RBAC (`admin`, `editor`, `creator`, `guest`), API tokens, audit log, and live bot status (`GET /api/admin/bots`).
+  - **Admin (`/admin`)**: Multi-user RBAC (`admin`, `editor`, `creator`, `guest`), API tokens, audit log, and live bot management (`Bots` tab — config, start/stop/restart, 1-click service user).
   - **Chat Bots**: Built-in **Discord** and **Matrix** bots running in-process with `serve`.
+
+## Performance (Release vs Python)
+
+Measured on Linux (`cargo run --release -p ytp-ytpmv --example parity_bench`) against Python `ytp-machine` Linux medians:
+
+| Workload | Rust (`--release`) | Python | Speedup |
+|---|---:|---:|---:|
+| `pronunciation_dictionary` | 24.65 ms | ~855 ms | **34.7×** |
+| `midi_metadata_100_tracks_100000_notes` | 32.29 ms | ~436 ms | **13.5×** |
+| `timeline_late_64_tracks_100000_notes` | 0.87 ms | ~9.8 ms | **11.3×** |
+| `opl3_repeated_notes_4_tracks` | 9.00 ms | ~520 ms | **57.8×** |
+| `validate_300_parts_10_corpora` | 0.32 ms | ~1.6 ms | **5.0×** |
+| `sing_and_vocode_5s` (TD-PSOLA + vocoder) | 196.49 ms | — | **25× realtime** |
+| `ytpmv_screen_md_1080p_60frames` (1080p) | 217.29 ms | — | **276 fps** |
 
 ## Packages & Installation
 
