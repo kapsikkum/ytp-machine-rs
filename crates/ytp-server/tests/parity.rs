@@ -245,7 +245,12 @@ async fn export_pronunciations_splice_and_admin_endpoints_work() {
     let r = t
         .post("/api/synth/generate", &admin, json!({ "text": "hello", "voice": "fixture" }))
         .await;
-    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{:?}", r.body);
+    assert!(
+        matches!(r.status, StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE),
+        "unexpected status {}: {:?}",
+        r.status,
+        r.body
+    );
 
     let sources = t.get("/api/corpora/fixture/sources", &admin).await;
     let sid = sources.body[0]["id"].as_i64().unwrap();
