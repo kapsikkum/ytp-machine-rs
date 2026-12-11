@@ -31,7 +31,7 @@ use crate::jobs::NewJob;
 use crate::ytpmv::{api_error, ascii_json, MAX_MIDI_BYTES};
 use crate::AppState;
 
-const MAX_PARTS: usize = 256;
+const MAX_PARTS: usize = 2048;
 
 fn corpus_recommend_lock(corpus: &str) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();

@@ -147,7 +147,16 @@ pub fn extract_window(seg: &Segment, pad_end: f64, audio: &AudioCache) -> (f64, 
     } else {
         stored_end.max(start + 0.05)
     };
-    (start, want.max(floor))
+    let mut want = want.max(floor);
+    if !edited && (seg.trim_start > 0.0 || seg.trim_end > 0.0) {
+        if seg.trim_start > 0.0 {
+            start = (start + seg.trim_start).min((want - 0.04).max(start));
+        }
+        if seg.trim_end > 0.0 {
+            want = (want - seg.trim_end).max(start + 0.04);
+        }
+    }
+    (start, want)
 }
 
 /// `(source span, sounding length, total output length)` of one segment.
@@ -228,4 +237,41 @@ pub fn total_duration(segments: &[Segment], opts: &GenerationOptions, audio: &Au
         t += segment_durations(seg, win, opts).2;
     }
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NoAudio;
+
+    #[test]
+    fn extract_window_applies_trim_and_respects_floor() {
+        let audio = AudioCache::new(&NoAudio);
+        let base = Segment {
+            word: "hello".into(),
+            start_time: 1.0,
+            end_time: 1.3,
+            source_file: "a.mp4".into(),
+            ..Default::default()
+        };
+        let (s0, e0) = extract_window(&base, PAD_END, &audio);
+
+        let mut trimmed = base.clone();
+        trimmed.trim_start = 0.03;
+        trimmed.trim_end = 0.05;
+        let (s1, e1) = extract_window(&trimmed, PAD_END, &audio);
+        assert!((s1 - (s0 + 0.03)).abs() < 1e-9);
+        assert!((e1 - (e0 - 0.05)).abs() < 1e-9);
+
+        let mut extreme = base.clone();
+        extreme.trim_start = 10.0;
+        extreme.trim_end = 10.0;
+        let (s2, e2) = extract_window(&extreme, PAD_END, &audio);
+        assert!(e2 - s2 >= 0.04 - 1e-9);
+
+        let mut edited = extreme;
+        edited.edited = true;
+        let (s3, e3) = extract_window(&edited, PAD_END, &audio);
+        assert_eq!((s3, e3), (1.0, 1.3));
+    }
 }

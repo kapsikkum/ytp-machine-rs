@@ -367,13 +367,11 @@ pub fn find_phoneme_splice(
         raw = guess_phonemes(target_word);
     }
     let raw = raw?;
-    let mut approximate = mode != "strict" && word_to_phonemes(target_word).is_none();
+    let approximate = mode != "strict" && word_to_phonemes(target_word).is_none();
     let target: Vec<String> = raw.iter().map(|p| equiv(p).to_string()).collect();
-    let n = target.len();
 
     let pindex: Arc<PhoneIndex> = cx.pool.phone_index();
     let index = &pindex.by_phone;
-    let half_index = &pindex.half_index;
 
     // A recipe saved for this corpus wins over the built-in one.
     let key = target_word.to_lowercase();
@@ -387,6 +385,43 @@ pub fn find_phoneme_splice(
             }
         }
     }
+
+    plan_phoneme_splice(cx, rng, &target, approximate, penalty, mode, max_units)
+}
+
+/// Cover custom ARPAbet `target_phones` with the fewest source units.
+pub fn find_phoneme_splice_phones(
+    cx: &SpliceCtx,
+    rng: &mut PyRandom,
+    target_phones: &[String],
+    penalty: &Penalty,
+    mode: &str,
+    max_units: usize,
+) -> Option<Vec<Segment>> {
+    if target_phones.is_empty() {
+        return None;
+    }
+    let _pronunciations = cx.pool.scope();
+    let target: Vec<String> = target_phones.iter().map(|p| equiv(p).to_string()).collect();
+    plan_phoneme_splice(cx, rng, &target, false, penalty, mode, max_units)
+}
+
+fn plan_phoneme_splice(
+    cx: &SpliceCtx,
+    rng: &mut PyRandom,
+    target: &[String],
+    mut approximate: bool,
+    penalty: &Penalty,
+    mode: &str,
+    max_units: usize,
+) -> Option<Vec<Segment>> {
+    let n = target.len();
+    if n == 0 {
+        return None;
+    }
+    let pindex: Arc<PhoneIndex> = cx.pool.phone_index();
+    let index = &pindex.by_phone;
+    let half_index = &pindex.half_index;
 
     enum Prev {
         Skip(usize),
@@ -425,12 +460,22 @@ pub fn find_phoneme_splice(
             }
             let front_cut = e.pos > 0;
             let end_cut = e.pos + matched < e.phones.len();
+            let j = i + matched;
             let mut cost = dp[i] + 1.0 - 0.08 * matched as f64 + SUB_COST * subs as f64;
             if front_cut {
                 cost += 0.12;
             }
             if end_cut {
                 cost += 0.12;
+            }
+            if !front_cut && !end_cut && matched >= 2 {
+                cost -= 0.30;
+            }
+            if i == 0 && !front_cut {
+                cost -= 0.12;
+            }
+            if j == n && !end_cut {
+                cost -= 0.12;
             }
             cost -= 0.04 * e.clips.len().min(10) as f64 / 10.0;
             if is_function_word(&e.word)
@@ -448,7 +493,6 @@ pub fn find_phoneme_splice(
             if !penalty.is_empty() {
                 cost += 0.7 * cx.pool.clips[clip].id.map_or(0, |id| penalty.get(&id).copied().unwrap_or(0)) as f64;
             }
-            let j = i + matched;
             if cost < dp[j] {
                 dp[j] = cost;
                 prev[j] = Some(Prev::Unit(
@@ -521,7 +565,7 @@ pub fn find_phoneme_splice(
     if chosen.is_empty() {
         return None;
     }
-    let mut segs = realise(cx, rng, &chosen, &target, index, penalty, max_units)?;
+    let mut segs = realise(cx, rng, &chosen, target, index, penalty, max_units)?;
     if approximate {
         for s in &mut segs {
             s.approx = true;
@@ -776,11 +820,175 @@ fn realise(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::NoAudio;
+    use crate::model::Clip;
 
     #[test]
     fn near_is_symmetric_enough() {
         assert!(near("P").contains(&"B"));
         assert!(!near("P").contains(&"P"));
         assert!(near("ZZ").is_empty());
+    }
+
+    #[test]
+    fn whole_word_bonus_prefers_uncut_word_over_midword_cuts() {
+        let mk_clip = |id: i64, word: &str, start: f64, phones: &[(&str, f64, f64)]| Clip {
+            id: Some(id),
+            source_id: 1,
+            word: word.into(),
+            start_time: start,
+            end_time: start + phones.last().unwrap().2,
+            source_file: "a.mp4".into(),
+            prev_end: Some(start - 0.1),
+            next_start: Some(start + phones.last().unwrap().2 + 0.1),
+            bleed_risk: false,
+            edited: false,
+            tone: None,
+            phones: Some(phones.iter().map(|(p, a, b)| (p.to_string(), *a, *b)).collect()),
+        };
+        let mut pool = Pool::from_words(
+            "t",
+            &[],
+            vec![
+                (
+                    "together".into(),
+                    vec![mk_clip(
+                        1,
+                        "together",
+                        10.0,
+                        &[
+                            ("T", 0.0, 0.08),
+                            ("AH", 0.08, 0.16),
+                            ("G", 0.16, 0.24),
+                            ("EH", 0.24, 0.34),
+                            ("DH", 0.34, 0.42),
+                            ("ER", 0.42, 0.52),
+                        ],
+                    )],
+                ),
+                (
+                    "night".into(),
+                    vec![mk_clip(
+                        2,
+                        "night",
+                        20.0,
+                        &[("N", 0.0, 0.10), ("AY", 0.10, 0.25), ("T", 0.25, 0.35)],
+                    )],
+                ),
+                (
+                    "tonails".into(),
+                    vec![mk_clip(
+                        3,
+                        "tonails",
+                        30.0,
+                        &[
+                            ("T", 0.0, 0.08),
+                            ("AH", 0.08, 0.16),
+                            ("N", 0.16, 0.26),
+                            ("EY", 0.26, 0.38),
+                            ("L", 0.38, 0.46),
+                            ("Z", 0.46, 0.56),
+                        ],
+                    )],
+                ),
+                (
+                    "right".into(),
+                    vec![mk_clip(
+                        4,
+                        "right",
+                        40.0,
+                        &[("R", 0.0, 0.10), ("AY", 0.10, 0.25), ("T", 0.25, 0.35)],
+                    )],
+                ),
+            ],
+        );
+        pool.pron = Some(Arc::new(ytp_text::UserDict::from_csv(
+            None,
+            Some("tonails,T AH N EY L Z"),
+        )));
+        let audio = AudioCache::new(&NoAudio);
+        let cx = SpliceCtx { pool: &pool, tone: None, audio: &audio };
+        let mut rng = PyRandom::from_int(1);
+        let segs = find_phoneme_splice(&cx, &mut rng, "tonight", &HashMap::new(), "strict", 8).unwrap();
+        let sources: Vec<Option<&str>> = segs.iter().map(|s| s.spliced_from.as_deref()).collect();
+        assert_eq!(sources, vec![Some("together"), Some("night")]);
+        assert!(!segs[1].cut);
+    }
+
+    #[test]
+    fn onset_alignment_prefers_word_initial_attack_and_custom_phones() {
+        let mk_clip = |id: i64, word: &str, start: f64, phones: &[(&str, f64, f64)]| Clip {
+            id: Some(id),
+            source_id: 1,
+            word: word.into(),
+            start_time: start,
+            end_time: start + phones.last().unwrap().2,
+            source_file: "a.mp4".into(),
+            prev_end: Some(start - 0.1),
+            next_start: Some(start + phones.last().unwrap().2 + 0.1),
+            bleed_risk: false,
+            edited: false,
+            tone: None,
+            phones: Some(phones.iter().map(|(p, a, b)| (p.to_string(), *a, *b)).collect()),
+        };
+        let mut pool = Pool::from_words(
+            "t",
+            &[],
+            vec![
+                (
+                    "street".into(),
+                    vec![mk_clip(
+                        1,
+                        "street",
+                        10.0,
+                        &[
+                            ("S", 0.0, 0.08),
+                            ("T", 0.08, 0.16),
+                            ("R", 0.16, 0.24),
+                            ("IY", 0.24, 0.34),
+                            ("T", 0.34, 0.44),
+                        ],
+                    )],
+                ),
+                (
+                    "read".into(),
+                    vec![mk_clip(
+                        2,
+                        "read",
+                        20.0,
+                        &[("R", 0.0, 0.10), ("IY", 0.10, 0.22), ("D", 0.22, 0.32)],
+                    )],
+                ),
+                (
+                    "built".into(),
+                    vec![mk_clip(
+                        3,
+                        "built",
+                        30.0,
+                        &[
+                            ("B", 0.0, 0.08),
+                            ("IH", 0.08, 0.18),
+                            ("L", 0.18, 0.26),
+                            ("T", 0.26, 0.36),
+                        ],
+                    )],
+                ),
+            ],
+        );
+        pool.pron = Some(Arc::new(ytp_text::UserDict::from_csv(
+            None,
+            Some("street,S T R IY T\nread,R IY D\nbuilt,B IH L T"),
+        )));
+        let audio = AudioCache::new(&NoAudio);
+        let cx = SpliceCtx { pool: &pool, tone: None, audio: &audio };
+        let mut rng = PyRandom::from_int(1);
+        let phones: Vec<String> = ["R", "IY", "B", "IH", "L", "T"]
+            .iter()
+            .map(|s| (*s).into())
+            .collect();
+        let segs = find_phoneme_splice_phones(&cx, &mut rng, &phones, &HashMap::new(), "strict", 8)
+            .unwrap();
+        let sources: Vec<Option<&str>> = segs.iter().map(|s| s.spliced_from.as_deref()).collect();
+        assert_eq!(sources, vec![Some("read"), Some("built")]);
     }
 }

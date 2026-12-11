@@ -248,6 +248,21 @@ impl CorpusStore {
             }
         }
         names.sort();
+        if let Some(default) = std::env::var("YTP_DEFAULT_CORPUS")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("MRS_CORPUS")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+        {
+            let default = default.trim();
+            if let Some(pos) = names.iter().position(|n| n == default) {
+                let name = names.remove(pos);
+                names.insert(0, name);
+            }
+        }
         let mut out = Vec::new();
         for n in names {
             match self.get(&n).await {
@@ -430,5 +445,42 @@ mod tests {
             slug_from_filename("corpus-2026-01-01.tar.zst"),
             "corpus-2026-01-01"
         );
+    }
+
+    #[tokio::test]
+    async fn list_orders_default_corpus_first() {
+        use sqlx::Executor;
+
+        let tmp = tempfile::tempdir().unwrap();
+        for slug in ["alpha", "mid", "zebra"] {
+            let dir = tmp.path().join(slug);
+            std::fs::create_dir_all(&dir).unwrap();
+            let db = dir.join(DB_NAME);
+            std::fs::File::create(&db).unwrap();
+            let mut conn = open_rw(&db).await.unwrap();
+            conn.execute(
+                "CREATE TABLE sources (id INTEGER PRIMARY KEY, video_id TEXT, source_file TEXT);
+                 CREATE TABLE word_clips (id INTEGER PRIMARY KEY, source_id INTEGER, word TEXT, start_time REAL, end_time REAL, source_file TEXT);",
+            )
+            .await
+            .unwrap();
+            let _ = conn.close().await;
+        }
+
+        let store = CorpusStore::open(tmp.path(), Limits::default()).unwrap();
+        std::env::remove_var("YTP_DEFAULT_CORPUS");
+        std::env::remove_var("MRS_CORPUS");
+
+        let names = |list: Vec<Corpus>| list.into_iter().map(|c| c.name).collect::<Vec<_>>();
+        assert_eq!(names(store.list().await.unwrap()), vec!["alpha", "mid", "zebra"]);
+
+        std::env::set_var("MRS_CORPUS", "zebra");
+        assert_eq!(names(store.list().await.unwrap()), vec!["zebra", "alpha", "mid"]);
+
+        std::env::set_var("YTP_DEFAULT_CORPUS", "mid");
+        assert_eq!(names(store.list().await.unwrap()), vec!["mid", "alpha", "zebra"]);
+
+        std::env::remove_var("YTP_DEFAULT_CORPUS");
+        std::env::remove_var("MRS_CORPUS");
     }
 }

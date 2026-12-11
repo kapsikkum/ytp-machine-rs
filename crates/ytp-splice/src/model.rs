@@ -102,6 +102,8 @@ pub struct Segment {
     pub cut: bool,
     pub note: Option<ytp_text::Note>,
     pub vocode: bool,
+    pub trim_start: f64,
+    pub trim_end: f64,
 }
 
 impl Segment {

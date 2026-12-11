@@ -1,0 +1,16 @@
+[Unit]
+Description=YTP Machine server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ytp-machine --data-dir /var/lib/ytp-machine serve --bind 127.0.0.1:8765
+DynamicUser=yes
+StateDirectory=ytp-machine
+EnvironmentFile=-/etc/default/ytp-machine
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

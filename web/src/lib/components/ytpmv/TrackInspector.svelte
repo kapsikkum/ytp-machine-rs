@@ -120,6 +120,10 @@
     if (!part) return;
     part.text = text;
     part.take = take;
+    if (part.text.trim() && part.mute && !part.base.text) {
+      part.mute = false;
+      part.visible = true;
+    }
     onsamplechange?.(part);
     onedit?.(`${part.id}:alt`);
   }
@@ -168,6 +172,8 @@
     if (nowOnChip && !part.base.text) {
       part.mute = false;
       part.visible = true;
+    } else if (!nowOnChip && !synth && part.text.trim()) {
+      onsamplechange?.(part);
     }
     onedit?.(`${part.id}:instrument`);
   }
@@ -212,6 +218,9 @@
             placeholder="a word or phrase"
             aria-label="Sample for {p.instrument}"
             oninput={(e) => setTextValue(e.currentTarget.value)}
+            onchange={(e) => {
+              if (e.currentTarget.value !== p.text) setTextValue(e.currentTarget.value);
+            }}
           />
           <datalist id="ytpmv-words">{#each words as w (w)}<option value={w}></option>{/each}</datalist>
         </div>

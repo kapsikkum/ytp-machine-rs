@@ -7,6 +7,10 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 publish = false
+authors = ["kapsikkum"]
+description = "High-performance Rust YTP, YTPMV, Studio NLE, and neural voice synthesis server"
+repository = "https://github.com/kapsikkum/ytp-machine-rs"
+homepage = "https://github.com/kapsikkum/ytp-machine-rs"
 
 [workspace.dependencies]
 ytp-core = { path = "crates/ytp-core" }

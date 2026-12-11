@@ -95,6 +95,10 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
+fn env_fallback(primary: &str, fallback: &str) -> Option<String> {
+    env(primary).or_else(|| env(fallback))
+}
+
 pub fn truthy(v: &str) -> bool {
     matches!(
         v.trim().to_lowercase().as_str(),
@@ -102,22 +106,28 @@ pub fn truthy(v: &str) -> bool {
     )
 }
 
+fn parse_csv(v: String) -> HashSet<String> {
+    v.split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn csv(name: &str) -> HashSet<String> {
-    env(name)
-        .map(|v| {
-            v.split(',')
-                .map(str::trim)
-                .filter(|x| !x.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
+    env(name).map(parse_csv).unwrap_or_default()
+}
+
+fn csv_fallback(primary: &str, fallback: &str) -> HashSet<String> {
+    env_fallback(primary, fallback)
+        .map(parse_csv)
         .unwrap_or_default()
 }
 
 /// A user list, forgiving the missing `@` everyone leaves off. `*:server` is a
 /// wildcard and is left alone.
-fn matrix_users(name: &str) -> HashSet<String> {
-    csv(name)
+fn parse_matrix_users(items: HashSet<String>) -> HashSet<String> {
+    items
         .into_iter()
         .map(|u| {
             if u.starts_with('@') || u.starts_with('*') {
@@ -127,6 +137,14 @@ fn matrix_users(name: &str) -> HashSet<String> {
             }
         })
         .collect()
+}
+
+fn matrix_users(name: &str) -> HashSet<String> {
+    parse_matrix_users(csv(name))
+}
+
+fn matrix_users_fallback(primary: &str, fallback: &str) -> HashSet<String> {
+    parse_matrix_users(csv_fallback(primary, fallback))
 }
 
 fn flag_or_credentials(var: &str, has_credentials: bool) -> bool {
@@ -153,10 +171,10 @@ impl Settings {
             .map(|u| u.trim_end_matches('/').to_string())
             .unwrap_or_default();
 
-        let homeserver = env("YTP_MATRIX_HOMESERVER").unwrap_or_default();
-        let user = env("YTP_MATRIX_USER").unwrap_or_default();
-        let password = env("YTP_MATRIX_PASSWORD").unwrap_or_default();
-        let token = env("YTP_MATRIX_TOKEN").unwrap_or_default();
+        let homeserver = env_fallback("YTP_MATRIX_HOMESERVER", "MATRIX_HOMESERVER").unwrap_or_default();
+        let user = env_fallback("YTP_MATRIX_USER", "MATRIX_USER").unwrap_or_default();
+        let password = env_fallback("YTP_MATRIX_PASSWORD", "MATRIX_PASSWORD").unwrap_or_default();
+        let token = env_fallback("YTP_MATRIX_TOKEN", "MATRIX_ACCESS_TOKEN").unwrap_or_default();
         let has_matrix = !homeserver.is_empty() && !user.is_empty() && (!password.is_empty() || !token.is_empty());
         let cooldown = env("YTP_MATRIX_COOLDOWN")
             .and_then(|v| v.parse::<f64>().ok())
@@ -171,8 +189,8 @@ impl Settings {
                 token,
                 device_name: env("YTP_MATRIX_DEVICE_NAME").unwrap_or_else(|| "ytp-machine".into()),
                 prefix: env("YTP_MATRIX_PREFIX").unwrap_or_else(|| prefix.clone()),
-                rooms: csv("YTP_MATRIX_ROOMS"),
-                users: matrix_users("YTP_MATRIX_USERS"),
+                rooms: csv_fallback("YTP_MATRIX_ROOMS", "MATRIX_ALLOWED_ROOMS"),
+                users: matrix_users_fallback("YTP_MATRIX_USERS", "MATRIX_ALLOWED_USERS"),
                 admins: matrix_users("YTP_MATRIX_ADMINS"),
                 cooldown,
                 public_url: public_url.clone(),
@@ -214,7 +232,7 @@ impl Settings {
             service_user: env("YTP_BOT_USER").unwrap_or_else(|| "bot".into()),
             default_role: env("YTP_DISCORD_DEFAULT_ROLE").unwrap_or(default_role),
             prefix,
-            mv_max_seconds: env("YTP_BOT_MV_MAX_SECONDS")
+            mv_max_seconds: env_fallback("YTP_BOT_MV_MAX_SECONDS", "MATRIX_MV_MAX_SECONDS")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(120)
                 .max(1),
@@ -399,5 +417,87 @@ mod tests {
         s.public_url = "not-a-url".into();
         let report = s.check_config();
         assert!(report.iter().any(|l| l.starts_with("problem") && l.contains("YTP_PUBLIC_URL")));
+    }
+
+    #[test]
+    fn matrix_legacy_fallbacks_and_precedence() {
+        let vars = [
+            "YTP_MATRIX_BOT",
+            "YTP_MATRIX_HOMESERVER",
+            "MATRIX_HOMESERVER",
+            "YTP_MATRIX_USER",
+            "MATRIX_USER",
+            "YTP_MATRIX_PASSWORD",
+            "MATRIX_PASSWORD",
+            "YTP_MATRIX_TOKEN",
+            "MATRIX_ACCESS_TOKEN",
+            "YTP_MATRIX_ROOMS",
+            "MATRIX_ALLOWED_ROOMS",
+            "YTP_MATRIX_USERS",
+            "MATRIX_ALLOWED_USERS",
+            "YTP_BOT_MV_MAX_SECONDS",
+            "MATRIX_MV_MAX_SECONDS",
+        ];
+        for v in vars {
+            std::env::remove_var(v);
+        }
+
+        std::env::set_var("MATRIX_HOMESERVER", "https://legacy.example.org/");
+        std::env::set_var("MATRIX_USER", "@legacy:example.org");
+        std::env::set_var("MATRIX_PASSWORD", "legacy-pass");
+        std::env::set_var("MATRIX_ACCESS_TOKEN", "legacy-tok");
+        std::env::set_var("MATRIX_ALLOWED_ROOMS", "!r1:example.org, !r2:example.org");
+        std::env::set_var("MATRIX_ALLOWED_USERS", "alice:example.org, @bob:example.org");
+        std::env::set_var("MATRIX_MV_MAX_SECONDS", "45");
+
+        let s = Settings::from_env();
+        assert_eq!(s.mv_max_seconds, 45);
+        let m = s.matrix.expect("legacy MATRIX_* should enable matrix");
+        assert_eq!(m.homeserver, "https://legacy.example.org");
+        assert_eq!(m.user, "@legacy:example.org");
+        assert_eq!(m.password, "legacy-pass");
+        assert_eq!(m.token, "legacy-tok");
+        assert_eq!(
+            m.rooms,
+            ["!r1:example.org", "!r2:example.org"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
+        assert_eq!(
+            m.users,
+            ["@alice:example.org", "@bob:example.org"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
+
+        // Empty YTP_* still falls back; non-empty YTP_* overrides.
+        std::env::set_var("YTP_MATRIX_HOMESERVER", "   ");
+        std::env::set_var("YTP_MATRIX_USER", "@new:example.org");
+        std::env::set_var("YTP_MATRIX_TOKEN", "new-tok");
+        std::env::set_var("YTP_MATRIX_ROOMS", "!new:example.org");
+        std::env::set_var("YTP_MATRIX_USERS", "*:example.org");
+        std::env::set_var("YTP_BOT_MV_MAX_SECONDS", "90");
+
+        let s2 = Settings::from_env();
+        assert_eq!(s2.mv_max_seconds, 90);
+        let m2 = s2.matrix.unwrap();
+        assert_eq!(m2.homeserver, "https://legacy.example.org");
+        assert_eq!(m2.user, "@new:example.org");
+        assert_eq!(m2.password, "legacy-pass");
+        assert_eq!(m2.token, "new-tok");
+        assert_eq!(
+            m2.rooms,
+            ["!new:example.org"].into_iter().map(str::to_string).collect()
+        );
+        assert_eq!(
+            m2.users,
+            ["*:example.org"].into_iter().map(str::to_string).collect()
+        );
+
+        for v in vars {
+            std::env::remove_var(v);
+        }
     }
 }

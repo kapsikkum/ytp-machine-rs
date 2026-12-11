@@ -120,6 +120,14 @@
                 ontextinput?.(p);
                 onedit?.(`${p.id}:text`);
               }}
+              onchange={(e) => {
+                if (e.currentTarget.value !== p.text) {
+                  p.text = e.currentTarget.value;
+                  p.take = 0;
+                  ontextinput?.(p);
+                  onedit?.(`${p.id}:text`);
+                }
+              }}
             />
             <button type="button" class="play" disabled={busy !== '' || !p.text.trim()} onclick={() => onplayword(p)} title="Hear the clip">▶</button>
             <button type="button" aria-label="Previous take" onclick={() => stepTake(p, -1)}>◀</button>
@@ -148,6 +156,10 @@
                   onclick={() => {
                     p.text = a.text;
                     p.take = a.take;
+                    if (p.text.trim() && p.mute && !p.base.text) {
+                      p.mute = false;
+                      p.visible = true;
+                    }
                     onsamplechange?.(p);
                     onedit?.(`${p.id}:alt`);
                   }}
@@ -174,6 +186,9 @@
             <select bind:value={p.corpus} aria-label="Voice for {p.instrument}" onchange={() => onvoice(p)}>
               <option value="">voice: {defaultVoice || 'default'}</option>
               {#each $corpora as c (c.name)}<option value={c.name}>{c.name}</option>{/each}
+              {#if p.corpus && !$corpora.some((c) => c.name === p.corpus)}
+                <option value={p.corpus}>{p.corpus} (not installed)</option>
+              {/if}
             </select>
           {/if}
           <select
@@ -181,9 +196,12 @@
             aria-label="Instrument for {p.instrument}"
             onchange={(e) => {
               p.tone = e.currentTarget.value;
-              if (isOnChip(analysis, pa, p, chip, synth) && !p.base.text) {
+              const nowOnChip = isOnChip(analysis, pa, p, chip, synth);
+              if (nowOnChip && !p.base.text) {
                 p.mute = false;
                 p.visible = true;
+              } else if (!nowOnChip && !synth && p.text.trim()) {
+                onsamplechange?.(p);
               }
               onedit?.(`${p.id}:instrument`);
             }}

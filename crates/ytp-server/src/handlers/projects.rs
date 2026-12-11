@@ -18,7 +18,7 @@ use crate::projects::{self, kind_name, parse_project, SongRequest, MAX_PROJECT_B
 use crate::ytpmv::ascii_json;
 use crate::AppState;
 
-const MAX_PARTS: usize = 256;
+const MAX_PARTS: usize = 2048;
 
 /// A project the caller may open; anything else does not exist for them.
 async fn open(st: &AppState, me: &CurrentUser, id: i64) -> ApiResult<StoredProject> {

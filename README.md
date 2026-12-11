@@ -1,163 +1,228 @@
 # ytp-machine
 
-Rust rewrite of the "michael-rosen-says" YTP generator: splices word clips from
-a speech corpus into YouTube Poop videos (with singing and channel vocoding) and
-YTPMV music (including emulated retro sound chips and console screens), behind a
-multi-user web UI (SvelteKit, embedded in the binary), CLI subcommands, and
-optional Matrix/Discord chat bots.
+Rust + SvelteKit rewrite of the **michael-rosen-says** (`ytp-machine`) YTP/YTPMV generator. Ships as a single static binary with an embedded SvelteKit web UI, CLI subcommands, and built-in Matrix/Discord chat bots — **5x–58x faster** than the Python implementation with **100% feature parity**.
 
-Full feature parity with the Python app is implemented: YTP generation with
-singing/vocoding, YTPMV rendering and MIDI workbench, Studio timeline projects,
-corpus management (`.tar.zst` bundles, tone measurement, noise detection,
-`pronunciations.csv`, saved splice recipes, clip cache), and chat bots.
-API contract: [`docs/api.md`](docs/api.md).
+Requires `ffmpeg` on `PATH` (tested with 8.0.1) or configured via `--ffmpeg <path>` / `YTP_FFMPEG`. API contract: [`docs/api.md`](docs/api.md).
 
-Rendering needs `ffmpeg` on `PATH` (tested with 8.0.1), or `--ffmpeg <path>`.
+## Overview & Feature Highlights
 
-## Layout
+- **YTP (`/say`)**: Word-stitching, pronunciation overrides (`pronunciations.csv`), sentence mixing, singing/pitch tracking (TD-PSOLA), channel vocoding, and 11 glitch/effect transforms.
+- **YTPMV (`/ytpmv`)**:
+  - Instant streaming preview (`POST /api/ytpmv/preview-stream`) alongside cached aligned window previews and full-quality export.
+  - Classic 16:9 console/video grid layout, oscilloscopes, and retro console screens.
+  - Emulated retro sound chips: NES 2A03, Game Boy, SNES S-DSP, Genesis/Mega Drive YM2612 + SN76489, AdLib/OPL2/OPL3, and C64 SID 6581/8580.
+  - 5 real Mega Drive game drum kits (**Sonic 2**, **Sonic 3 & Knuckles**, **Streets of Rage 2**, **Thunder Force IV**, **Castlevania: Bloodlines** — 30 patches) plus 7 Mega Drive game FM basses.
+  - Live mute/solo/voice switching during playback.
+- **Studio NLE (`/`)**:
+  - Fixed-viewport multi-track timeline editor with snapping, cross-track drag, multi-select, ripple delete, bounded 200-step undo/redo (`Ctrl+Z`, `Ctrl+Shift+Z`, `Ctrl+Y`), and keyboard shortcuts.
+  - Interactive Picture-in-Picture (PiP) overlay (`Clip.place` bounding box), YTP effect presets + bypass + copy/paste, and per-note song editing.
+  - Integrated **Mini Say**, **Mini YTPMV**, and **Media** side panels plus OS drag-and-drop import.
+  - Project persistence via `GET /api/projects` and optimistic locking via `PATCH /api/projects/:id` (`revision`).
+- **Synthesise (`/speak`)**:
+  - Built-in pure-Rust **Qwen3-TTS** (`ytp-synth` using `qwen_tts` / Candle — CPU by default, optional `--features cuda`).
+  - External worker bridge (`YTP_SYNTH_URL` or one-shot `YTP_SYNTH_CMD`) supporting:
+    - **Kokoro-82M ONNX -> Applio RVC v2** (`tools/synth/rvc_worker.py`) for fast CPU voice conversion, with Colab GPU training notebook (`tools/synth/train_rvc_colab.ipynb`).
+    - **Chatterbox** (`tools/synth/chatterbox_worker.py`).
+    - **Qwen3-TTS LoRA** training & quantized CPU worker (`tools/synth/train_qwen_voice.py`, `tools/synth/qwen_worker.py`; see [`tools/synth/README.md`](tools/synth/README.md)).
+- **Corpus, Media & Admin**:
+  - **Corpus Editor (`/editor`)**: `.tar.zst` corpus bundles, tone measurement, noise clip detection, pronunciation overrides, and clip cache management.
+  - **Splice Editor (`/splice`)**: Saved splice recipes and phoneme-level clip tuning.
+  - **Media Library (`/media`)**: Per-user media uploads (up to 200 MB; video/audio/still allow-list).
+  - **Admin (`/admin`)**: Multi-user RBAC (`admin`, `editor`, `creator`, `guest`), API tokens, audit log, and live bot status (`GET /api/admin/bots`).
+  - **Chat Bots**: Built-in **Discord** and **Matrix** bots running in-process with `serve`.
 
-- `crates/ytp-core`: shared types (errors, events, timeline model, undo history)
+## Packages & Installation
+
+### Prebuilt Release Artifacts
+
+Download prebuilt binaries and installers from GitHub Releases:
+
+- **Debian / Ubuntu**: `.deb` package
+- **Linux portable**: `AppImage` and `.tar.gz` archive
+- **Windows**: `.exe` installer / `.zip` archive
+
+### Docker / GHCR
+
+Prebuilt container images are published to GitHub Container Registry:
+
+```sh
+docker pull ghcr.io/kapsikkum/ytp-machine-rs:latest
+```
+
+Run with Docker Compose using [`docker-compose.yml`](docker-compose.yml):
+
+```sh
+docker compose up -d
+```
+
+Or run the container directly:
+
+```sh
+docker run -d \
+  --name ytp-machine \
+  -p 8765:8765 \
+  -v ytp_data:/data \
+  ghcr.io/kapsikkum/ytp-machine-rs:latest
+```
+
+### Building from Source
+
+Build the SvelteKit frontend first so `rust-embed` bundles `web/build` into the `ytp-machine` binary (if `web/build` is missing, the server still compiles and serves a "UI not built" page):
+
+```sh
+cd web && npm ci && npm run build && cd ..
+cargo build --release -p ytp-server --locked
+```
+
+Enable optional CUDA acceleration for built-in Qwen3-TTS synthesis (`ytp-synth`):
+
+```sh
+cargo build --release -p ytp-server --locked --features cuda
+```
+
+Optional bot features (`matrix`, `discord`) are enabled by default and can be toggled with `--no-default-features` on `ytp-server`.
+
+## Upgrading from Python `ytp-machine` (In-Place `data-server` Upgrade)
+
+`ytp-machine-rs` can replace an existing Python `ytp-machine` (`data-server`) deployment in place without re-importing corpora or changing volume layouts:
+
+1. **Swap the container image** to `ghcr.io/kapsikkum/ytp-machine-rs:latest`.
+2. **Keep existing volume mounts**:
+   - `/app/data` (auto-detected by `docker/entrypoint.sh`, or `/data`).
+   - `/corpus:ro` (auto-seeds empty corpora on startup).
+   - `/packs:ro` (auto-installs `.tar.zst` corpus packs).
+   - Container runs as UID `1000:1000`, matching existing Python `data-server` file ownership.
+   - `MRS_CORPUS` or `YTP_DEFAULT_CORPUS` selects the default corpus.
+   - Legacy `michael_rosen.db` files are automatically migrated.
+3. **Reverse proxy headers**: If running behind Caddy, Nginx, or Traefik with HTTPS, set:
+   ```sh
+   YTP_TRUST_PROXY=true
+   YTP_SECURE_COOKIES=true
+   ```
+4. **First-run authentication**:
+   - On first start with an empty `app.db`, check container logs for the one-time `http://<host>/setup?token=...` URL to create the initial admin account, or run:
+     ```sh
+     ytp-machine user create --admin
+     ```
+     (or `ytp-machine user create <name> --role admin`).
+5. **Matrix & Discord bots**:
+   - Bots are built into `ytp-machine serve`, so no separate Python `ytp-machine-bot` container is needed.
+   - Existing `bot.env` `MATRIX_*` variables are accepted as fallbacks for `YTP_MATRIX_*`.
+   - Create a `bot` service account in `app.db` (or set `YTP_BOT_USER`) with a role that permits generation (e.g. `creator` or `editor`):
+     ```sh
+     ytp-machine user create bot --role creator
+     ```
+6. **Backups**: Include `app.db` (users, sessions, projects, audit log, tokens) alongside `corpora/*/corpus.db`.
+
+## Workspace Layout
+
+- `crates/ytp-core`: shared types (errors, events, timeline model, 200-step undo `History`)
 - `crates/ytp-text`: tokenizer, embedded CMUdict phonemes, number words, effects markup
-- `crates/ytp-splice`: clip choice, phoneme splicing, timeline (Python-compatible RNG)
-- `crates/ytp-music`: MIDI parsing, pitch tracking / TD-PSOLA singing, channel vocoder, retro sound chips (YM2612, NES 2A03, SN76489, SNES S-DSP, Game Boy, OPL2/OPL3, SID 6581/8580), mastering
-- `crates/ytp-ytpmv`: YTPMV orchestration, recommendations, mixing, console screens, oscilloscopes, video grid
-- `crates/ytp-media`: ffmpeg rendering and preview window pipeline
-- `crates/ytp-encode`: encoding presets and target sizing
-- `crates/ytp-auth`: users, roles, permissions, sessions, API tokens, audit log
-- `crates/ytp-corpus`: corpus bundles (`.tar.zst`) and corpus databases
-- `crates/ytp-bot`: Matrix and Discord chat bots
-- `crates/ytp-server`: the `ytp-machine` binary (axum server + `corpus`, `ytpmv`, `midi`, `bot`, `user` CLI subcommands)
-- `tools/text/export_data.py`: regenerates the vendored CMUdict/tables and test fixtures
-- `web/`: SvelteKit UI; `web/build` is embedded at compile time
+- `crates/ytp-splice`: clip selection, phoneme splicing, timeline planning (Python-compatible RNG)
+- `crates/ytp-music`: MIDI parsing, pitch tracking / TD-PSOLA singing, channel vocoder, retro sound chips (YM2612, NES 2A03, SN76489, SNES S-DSP, Game Boy, OPL2/OPL3, SID 6581/8580), Mega Drive drum kits & FM basses, mastering
+- `crates/ytp-ytpmv`: YTPMV orchestration, recommendations, mixing, console screens, oscilloscopes, 16:9 video grid, streaming preview
+- `crates/ytp-media`: `ffmpeg` probing, clip cutting, rendering, and preview window pipeline
+- `crates/ytp-encode`: encoding presets (`matrix`, `hq`, Discord size targets) and target sizing
+- `crates/ytp-render`: timeline composition, sequence rendering, PiP overlay layout, proxy generation
+- `crates/ytp-synth`: native pure-Rust Qwen3-TTS inference (`qwen_tts` / Candle, CPU + optional `cuda`) and external synth worker bridge (`YTP_SYNTH_URL` / `YTP_SYNTH_CMD`)
+- `crates/ytp-auth`: users, RBAC roles/permissions, sessions, API tokens, audit log (`app.db`)
+- `crates/ytp-corpus`: `.tar.zst` corpus bundles, corpus SQLite databases, tone & noise analysis
+- `crates/ytp-bot`: built-in Matrix and Discord chat bots
+- `crates/ytp-server`: `ytp-machine` binary (Axum HTTP/WebSocket server + `serve`, `user`, `corpus`, `ytpmv`, `midi`, `bot` CLI subcommands)
+- `web/`: SvelteKit frontend (`web/build` is embedded at compile time)
+- `tools/synth/`: RVC v2 (`rvc_worker.py`, `train_rvc_colab.ipynb`), Chatterbox (`chatterbox_worker.py`), and Qwen3-TTS LoRA/CPU (`train_qwen_voice.py`, `qwen_worker.py`) scripts
+- `tools/text/export_data.py`: regenerates vendored CMUdict/tables and test fixtures
+- `packaging/`: Linux (`.deb`, `AppImage`, `.tar.gz`) and Windows packaging assets
+- `docker/`: container entrypoint (`docker/entrypoint.sh`) and runtime helpers (alongside root [`Dockerfile`](Dockerfile) and [`docker-compose.yml`](docker-compose.yml))
 
-## Run
+## Running, Chat Bots, and Testing
+
+### Running the Server & CLI
+
+Start the server locally:
 
 ```sh
 cargo run -p ytp-server -- serve --data-dir ./data
 ```
 
-On first start the server prints a one-time `http://127.0.0.1:8765/setup?token=...`
-URL for creating the admin account. Other commands:
+Common `ytp-machine` CLI flags and environment variables:
+
+| Flag | Environment Variable | Default | Description |
+|---|---|---|---|
+| `--data-dir <PATH>` | `YTP_DATA_DIR` | `./data` | Directory holding `app.db` and `corpora/` |
+| `--bind <ADDR>` | `YTP_BIND` | `127.0.0.1:8765` | HTTP/WebSocket listen address |
+| `--ffmpeg <PATH>` | `YTP_FFMPEG` | `ffmpeg` on `PATH` | Path to `ffmpeg` binary |
+| `--job-workers <N>` | `YTP_JOB_WORKERS` | `2` | Max concurrent render jobs across users |
+| `--allowed-origin <URL>` | `YTP_ALLOWED_ORIGINS` | — | Extra allowed WebSocket origins (e.g. `http://localhost:5173` for Vite dev) |
+| `--trust-proxy` | `YTP_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` / `X-Forwarded-Host` |
+| `--secure-cookies` | `YTP_SECURE_COOKIES` | `false` | Always set `Secure` on session cookies |
+| `--clip-cache-mb <MB>` | `YTP_CLIP_CACHE_MB` | `500` | Cut-clip disk cache limit in MB (`0` disables) |
+| — | `YTP_SYNTH_URL` | — | Persistent HTTP external synth worker URL (e.g. `http://127.0.0.1:8799`) |
+| — | `YTP_SYNTH_CMD` | — | One-shot external synth worker command |
+| — | `YTP_DEFAULT_CORPUS` / `MRS_CORPUS` | — | Default corpus name |
+
+User & corpus management commands:
 
 ```sh
-cargo run -p ytp-server -- user create alice --role editor
-cargo run -p ytp-server -- user reset-password alice
+ytp-machine user create alice --role editor
+ytp-machine user reset-password alice
+ytp-machine corpus pack /path/to/corpus my-voice.tar.zst
+ytp-machine corpus install my-voice.tar.zst
 ```
 
-For UI development with Vite on another port, allow its origin for the WebSocket:
-`YTP_ALLOWED_ORIGINS=http://localhost:5173`.
+### Chat Bots
 
-Build the UI (`npm run build` in `web/`) before a release build of the server.
-If `web/build` is missing the server still compiles and shows a "UI not built" page.
+`ytp-machine serve` runs Matrix and Discord bots in the same process whenever their credentials are set in the environment. Connection errors are logged, reported in `GET /api/admin/bots`, and retried with backoff without stopping the server. Full variable reference: [`docs/api.md#chat-bots`](docs/api.md#chat-bots).
 
-## Studio
-
-The Studio is the editor at `/`; `/?project=<id>` opens a saved project. On `/ytp` and
-`/ytpmv`, **Open in Studio** calls the plan endpoint (`POST /api/ytp/plan` /
-`POST /api/ytpmv/plan` with `save: true`) and takes you to the new project, so nothing
-renders until you ask for it. Projects are listed at `GET /api/projects`; saving goes
-through `PATCH /api/projects/:id` with the `revision` you loaded, so a stale edit is
-refused instead of overwriting someone else's.
-
-Playback is a preview, not a stream: `POST /api/preview` returns one finished MP4 per aligned
-window (the Studio asks for 8 s, the API allows up to 30), and the next one is fetched while the
-current one plays. Windows
-are cached on disk: song windows render at about 10× realtime, a YTP window takes 1–2.5 s
-the first time and 1–60 ms once cached.
-
-Editing is per track (mute/solo) with an effects panel for the selected clip: speed
-(0.1–10), stretch (0.1–16), pitch (±48 semitones), volume (−80..40 dB), fades and pauses
-(0–60 s), reverse, stutter, flip, subword, and the 11 glitches. The server checks every
-value. Undo/redo is on the toolbar and on Ctrl+Z, Ctrl+Shift+Z and Ctrl+Y, with a bounded
-200-state history (`History` in `crates/ytp-core/src/history.rs`).
-
-To keep a result at full quality, **export** on a finished `/ytp` or `/ytpmv` result
-starts `POST /api/jobs/:id/export` with a preset from `GET /api/encode/presets`; the file
-is served at `GET /api/jobs/:id/result`. `hq` presets need the `export.hq` permission and
-are greyed out without it. A whole project renders with `POST /api/projects/:id/render`.
-
-Known limits: video clips that overlap on one track are still refused (clips on different tracks
-render as a picture-in-picture - half size at the bottom right, later track on top, each layer's own
-sound and caption kept, and `Clip.place` sets the box). `generated` clips expand when they render,
-for kind `ytp` only: nesting, audio-track placement and saving the expansion back are refused, and
-the real length wins over the authored placeholder. Uploaded media is private to the uploader (200 MB,
-video/audio/still allow-list) and a project can only play its owner's assets. Song projects are
-editable at track level only (notes are read-only), and preview windows show the track mix rather
-than every per-clip effect.
-
-## Chat bots
-
-`serve` can also run a Matrix bot and a Discord bot in the same process. Neither is needed; each
-turns on when its credentials are in the environment. A bot that can't connect (wrong token,
-network down) only logs, shows up in `GET /api/admin/bots` with its last error, and retries with
-a growing pause; it never stops the server. Full variable list: [`docs/api.md`](docs/api.md#chat-bots).
-
-Both bots run jobs as a **service account**, and decide what a chat person may ask for from the
-app role their chat identity maps to (`YTP_BOT_DEFAULT_ROLE`, `guest` unless set; on Discord
-`YTP_DISCORD_ROLES` can map Discord roles to app roles). The built-in `guest` can `say` and list
-voices but not make songs (`mv` needs `generate.ytpmv` + `export.render`; `voice` needs
-`corpus.edit`), so set the default role to `creator` or `editor` for a trusted server.
+Both bots run jobs as a service account (`bot` by default; override with `YTP_BOT_USER`) and authorize callers via `YTP_BOT_DEFAULT_ROLE` (`guest` unless set; `guest` can run `say` and `voices`, while `mv` requires `generate.ytpmv` + `export.render` and `voice` requires `corpus.edit`):
 
 ```sh
-# the account jobs run as (default name "bot"; YTP_BOT_USER to change). Give it a role that has
-# generate.ytp, generate.ytpmv and export.render.
 ytp-machine user create bot --role creator
 ```
 
-### Discord
+#### Discord
 
-1. <https://discord.com/developers/applications> → **New Application**.
-2. **Bot** tab → **Reset Token**, copy it into `YTP_DISCORD_TOKEN`.
-   Intents: none are needed for slash commands. To also answer `!ytp ...` messages, and to
-   remember MIDI files posted in a channel so `/ytp mv` works without attaching one, switch on
-   **Message Content Intent** here and set `YTP_DISCORD_PREFIX_COMMANDS=1` (or
-   `YTP_DISCORD_MESSAGE_CONTENT=1` for just the MIDI memory). Switching it on in the code but not
-   in the portal makes Discord refuse the connection (the status shows "Disallowed intents").
-3. **OAuth2 → URL Generator**: scopes `bot` and `applications.commands`; bot permissions *View
-   Channels*, *Send Messages*, *Attach Files*, *Read Message History* (and *Add Reactions* for the
-   `!ytp` 👀 acknowledgement). Open the generated URL to add the bot to your server.
-4. Environment (turn on **Developer Mode** in Discord to copy ids):
+1. Create an application at <https://discord.com/developers/applications> and copy the bot token into `YTP_DISCORD_TOKEN`.
+   - Slash commands need no privileged intents.
+   - To enable `!ytp ...` prefix commands or remember channel MIDI uploads for `/ytp mv`, enable **Message Content Intent** in the Discord portal and set `YTP_DISCORD_PREFIX_COMMANDS=1` (or `YTP_DISCORD_MESSAGE_CONTENT=1` for MIDI memory only).
+2. Invite the bot via **OAuth2 -> URL Generator** with scopes `bot` + `applications.commands` and permissions *View Channels*, *Send Messages*, *Attach Files*, *Read Message History* (plus *Add Reactions* for `!ytp` 👀 acknowledgements).
+3. Environment variables:
 
    ```sh
    YTP_DISCORD_TOKEN=...
-   YTP_DISCORD_GUILDS=123456789012345678        # servers / channels / users that may use it;
-   YTP_DISCORD_CHANNELS=...                     # any match is enough, none set = everyone
+   YTP_DISCORD_GUILDS=123456789012345678        # allowed guild / channel / user IDs;
+   YTP_DISCORD_CHANNELS=...                     # any match permits, none set = everyone
    YTP_DISCORD_ROLES=111...=editor,222...=creator
    YTP_BOT_DEFAULT_ROLE=creator
    ```
 
-Commands appear as `/ytp say`, `/ytp mv`, `/ytp mv-info`, `/ytp voices`, `/ytp voice`,
-`/ytp queue`, `/ytp help`. They register globally on start (Discord can take a few minutes to show
-new ones). `/ytp mv` takes an attached `.mid` (up to 2 MB), or uses the last MIDI posted or used
-in the channel (remembered until restart). Results upload at 10 MB, or 25/50 MB by the server's
-boost level. Note that Discord slash-command interactions expire after 15 minutes, after which
-status messages fall back to plain channel messages.
+Commands register globally on startup: `/ytp say`, `/ytp mv`, `/ytp mv-info`, `/ytp voices`, `/ytp voice`, `/ytp queue`, `/ytp help`. `/ytp mv` uses an attached `.mid` (up to 2 MB) or the most recent MIDI posted in the channel. Uploads target 10 MB, or 25/50 MB depending on server boost level.
 
-### Matrix
+#### Matrix
 
-1. Make an account for the bot on your homeserver (register normally, or with your server's admin
-   tooling). It does not need to be an admin.
-2. Environment:
+1. Create a non-admin bot account on your Matrix homeserver.
+2. Environment variables (`MATRIX_*` from legacy `bot.env` files are accepted as fallbacks for `YTP_MATRIX_*`):
 
    ```sh
    YTP_MATRIX_HOMESERVER=https://matrix.example.org
    YTP_MATRIX_USER=@ytp:example.org
    YTP_MATRIX_PASSWORD=...        # or YTP_MATRIX_TOKEN=<access token>
-   YTP_MATRIX_USERS=@you:example.org,*:friends.example   # who may use it / invite it
-   YTP_MATRIX_ROOMS=!abc:example.org                    # rooms it answers in
+   YTP_MATRIX_USERS=@you:example.org,*:friends.example   # allowed users / invites
+   YTP_MATRIX_ROOMS=!abc:example.org                    # allowed rooms
    ```
 
-   With a password the login is saved in `<data>/matrix/session.json` so restarts reuse the same
-   device. With neither list set the bot joins and answers anyone who invites it.
-3. Invite the bot to an **unencrypted** room (end-to-end encryption isn't supported: it leaves an
-   encrypted room it is invited to, and says so once in one it is already in). It only joins
-   invites from allowed users or rooms. Then `!ytp help`; a MIDI file posted in the room (or
-   replied to) is what `!ytp mv` plays. In a one-to-one room the prefix is optional and plain
-   text means "say this". Videos upload with the `matrix` preset.
+   Password logins persist to `<data>/matrix/session.json` so restarts reuse the same device.
+3. Invite the bot to an **unencrypted** room (E2EE is not supported). Run `!ytp help`; `!ytp mv` uses a MIDI posted in or replied to in the room, and in 1:1 rooms plain text acts as `say`. Videos encode with the `matrix` preset.
 
-## Test
+### Testing
 
 ```sh
 cargo test
 cargo clippy --all-targets
+```
+
+Frontend checks (from `web/`):
+
+```sh
+npm --prefix web run check
 ```

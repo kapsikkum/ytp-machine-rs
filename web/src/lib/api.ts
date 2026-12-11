@@ -1,7 +1,7 @@
 import type {
   AuditEntry,
   AuthStateResponse,
-  BotsReport,
+  BotsResponse,
   Corpus,
   CorpusClip,
   CorpusDiagnostics,
@@ -626,7 +626,11 @@ export const api = {
     audit: (q: { limit?: number; before?: number } = {}) =>
       request<AuditEntry[]>('/admin/audit', { query: { limit: q.limit, before: q.before } }),
     encoders: () => request<EncoderReport>('/admin/encoders'),
-    bots: () => request<BotsReport>('/admin/bots'),
+    bots: () => request<BotsResponse>('/admin/bots'),
+    saveBotsConfig: (body: Record<string, unknown>) => request<BotsResponse>('/admin/bots/config', json('PUT', body)),
+    botAction: (platform: 'matrix' | 'discord', action: 'start' | 'stop' | 'restart') =>
+      request<BotsResponse>(`/admin/bots/${enc(platform)}/${action}`, { method: 'POST' }),
+    ensureBotUser: () => request<BotsResponse>('/admin/bots/service-user', { method: 'POST' }),
     settings: () => request<AdminSettings>('/admin/settings'),
     updateSettings: (body: { encoder?: string; encode_workers?: number; clip_cache_mb?: number }) =>
       request<AdminSettings>('/admin/settings', json('PATCH', body))

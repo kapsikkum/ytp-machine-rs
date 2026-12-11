@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=YTP Machine
+Comment=YTP / YTPMV generator server and CLI
+Exec=ytp-machine
+Icon=ytp-machine
+Terminal=true
+Categories=AudioVideo;Video;

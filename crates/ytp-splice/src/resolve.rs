@@ -9,7 +9,7 @@ use ytp_text::tokenize::{effective_fx, tokenize_full, EffectiveFx};
 use crate::audio::AudioCache;
 use crate::model::{Report, Segment, TokenReport};
 use crate::options::GenerationOptions;
-use crate::phoneme_splice::{find_phoneme_splice, SpliceCtx};
+use crate::phoneme_splice::{find_phoneme_splice, find_phoneme_splice_phones, SpliceCtx};
 use crate::pool::Pool;
 use crate::prosody::{target as tone_target, ToneCtx};
 use crate::rng::PyRandom;
@@ -230,6 +230,19 @@ pub fn resolve_text(
         let tok_before = report.tokens.len();
         let tok_note = notes[i].clone();
         let tok_vocode = opts.vocode || fx[i].vocode;
+
+        if fx[i].skip {
+            report.tokens.push(TokenReport {
+                word: words[i].clone(),
+                status: "skipped".into(),
+                note: tok_note,
+                vocode: tok_vocode,
+                ..Default::default()
+            });
+            i += 1;
+            continue;
+        }
+
         let mut used_run = false;
         let mut cap = 1;
         let last_idx;
@@ -261,8 +274,20 @@ pub fn resolve_text(
             }
         }
 
+        let has_override = |f: &EffectiveFx| {
+            f.trim_start.is_some()
+                || f.trim_end.is_some()
+                || f.skip
+                || f.say.is_some()
+                || f.pron.is_some()
+        };
+
         // 1) A contiguous phrase already spoken in some source.
-        let run = if opts.phrases && full[i].stretch.is_empty() && fx[i].clip.is_none() {
+        let run = if opts.phrases
+            && full[i].stretch.is_empty()
+            && fx[i].clip.is_none()
+            && !has_override(&fx[i])
+        {
             find_run(&pool, &words, i)
         } else {
             None
@@ -275,6 +300,7 @@ pub fn resolve_text(
                     || !full[i + k + 1].stretch.is_empty()
                     || notes[i + k] != notes[i + k + 1]
                     || fx[i + k + 1] != fx[i]
+                    || has_override(&fx[i + k + 1])
                 {
                     rcap = k + 1;
                     break;
@@ -327,24 +353,43 @@ pub fn resolve_text(
 
         if !used_run {
             cap = 1;
-            let word = &words[i];
+            let say_word = fx[i]
+                .say
+                .as_deref()
+                .map(|s| ytp_text::clean_word(s, false))
+                .filter(|s| !s.is_empty());
+            let word: &str = say_word.as_deref().unwrap_or(&words[i]);
+            let pron_phones: Option<Vec<String>> = fx[i]
+                .pron
+                .as_deref()
+                .map(|p| {
+                    p.split(|c: char| c.is_whitespace() || c == '-')
+                        .map(|s| s.trim().to_ascii_uppercase())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|v| !v.is_empty());
             let chosen = fx[i].clip;
-            let mut clip = chosen.and_then(|want| {
-                pool.by_word
-                    .get(word)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .find(|&c| pool.clips[c].id == Some(want))
-            });
-            if clip.is_none() {
+            let mut clip = if pron_phones.is_some() {
+                None
+            } else {
+                chosen.and_then(|want| {
+                    pool.by_word
+                        .get(word)
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .find(|&c| pool.clips[c].id == Some(want))
+                })
+            };
+            if clip.is_none() && pron_phones.is_none() {
                 clip = find_clip(&pool, tone_ctx.as_ref(), rng, word, opts.clean_takes);
             }
             if let Some(ci) = clip {
-                report.found.push(word.clone());
+                report.found.push(word.to_string());
                 let c = &pool.clips[ci];
                 report.tokens.push(TokenReport {
-                    word: word.clone(),
+                    word: word.to_string(),
                     status: "found".into(),
                     clips: Some(c.id.into_iter().collect()),
                     note: tok_note.clone(),
@@ -374,15 +419,21 @@ pub fn resolve_text(
                     audio: rt.audio,
                 };
                 let penalty = pool.penalties(word);
-                match find_phoneme_splice(&cx, rng, word, &penalty, &mode, units_cap) {
+                let spliced = match pron_phones.as_deref() {
+                    Some(phones) => {
+                        find_phoneme_splice_phones(&cx, rng, phones, &penalty, &mode, units_cap)
+                    }
+                    None => find_phoneme_splice(&cx, rng, word, &penalty, &mode, units_cap),
+                };
+                match spliced {
                     Some(mut segs) => {
-                        report.spliced.push(word.clone());
+                        report.spliced.push(word.to_string());
                         let mut ids: Vec<i64> = segs.iter().filter_map(|s| s.id).collect();
                         ids.sort_unstable();
                         ids.dedup();
                         let approx = segs.iter().any(|s| s.approx);
                         report.tokens.push(TokenReport {
-                            word: word.clone(),
+                            word: word.to_string(),
                             status: "spliced".into(),
                             clips: Some(ids),
                             approx,
@@ -407,9 +458,9 @@ pub fn resolve_text(
                         segments.extend(segs);
                     }
                     None => {
-                        report.missing.push(word.clone());
+                        report.missing.push(word.to_string());
                         report.tokens.push(TokenReport {
-                            word: word.clone(),
+                            word: word.to_string(),
                             status: "missing".into(),
                             note: tok_note,
                             vocode: tok_vocode,
@@ -434,6 +485,20 @@ pub fn resolve_text(
 
         if segments.len() > seg_before {
             set_pacing(&mut segments, &pool, rt, rng, ends[last_idx], last_idx >= n - 1, stop_pause, word_gap, idle_ok);
+        }
+
+        let trim_start = fx[i].trim_start.unwrap_or(opts.trim_start_ms) / 1000.0;
+        let trim_end = fx[i].trim_end.unwrap_or(opts.trim_end_ms) / 1000.0;
+        if segments.len() > seg_before && (trim_start > 0.0 || trim_end > 0.0) {
+            let own_idx: Vec<usize> = (seg_before..segments.len())
+                .filter(|&k| segments[k].is_spoken())
+                .collect();
+            if let Some(&first) = own_idx.first() {
+                segments[first].trim_start = trim_start;
+            }
+            if let Some(&last) = own_idx.last() {
+                segments[last].trim_end = trim_end;
+            }
         }
 
         let f = &fx[i];
@@ -576,5 +641,99 @@ mod tests {
         assert!(rep.tokens[1].vocode);
         assert_eq!(rep.tokens[2].status, "missing");
         assert!(rep.tokens[2].note.is_none());
+    }
+
+    #[test]
+    fn resolves_skip_say_pron_and_trim_overrides() {
+        let mk_clip = |id: i64, word: &str, start: f64, phones: &[(&str, f64, f64)]| Clip {
+            id: Some(id),
+            source_id: 1,
+            word: word.to_string(),
+            start_time: start,
+            end_time: start + phones.last().unwrap().2,
+            source_file: "a.mp4".into(),
+            prev_end: None,
+            next_start: None,
+            bleed_risk: false,
+            edited: false,
+            tone: None,
+            phones: Some(phones.iter().map(|(p, a, b)| (p.to_string(), *a, *b)).collect()),
+        };
+        let mut pool_val = Pool::from_words(
+            "t",
+            &[("splice_mode", "strict")],
+            vec![
+                (
+                    "read".into(),
+                    vec![mk_clip(1, "read", 1.0, &[("R", 0.0, 0.1), ("IY", 0.1, 0.2), ("D", 0.2, 0.3)])],
+                ),
+                (
+                    "built".into(),
+                    vec![mk_clip(
+                        2,
+                        "built",
+                        1.3,
+                        &[("B", 0.0, 0.08), ("IH", 0.08, 0.18), ("L", 0.18, 0.26), ("T", 0.26, 0.36)],
+                    )],
+                ),
+                (
+                    "world".into(),
+                    vec![mk_clip(3, "world", 5.0, &[("W", 0.0, 0.1), ("ER", 0.1, 0.2), ("L", 0.2, 0.3), ("D", 0.3, 0.4)])],
+                ),
+            ],
+        );
+        pool_val.pron = Some(Arc::new(ytp_text::UserDict::from_csv(
+            None,
+            Some("read,R IY D\nbuilt,B IH L T"),
+        )));
+        let pool = Arc::new(pool_val);
+        let opts = GenerationOptions::from_json(&serde_json::json!({
+            "phrases": true,
+            "trim_start_ms": 15.0,
+            "trim_end_ms": 20.0
+        }));
+        let no_voices = |_: &str| None;
+        let audio = AudioCache::new(&NoAudio);
+        let rt = Runtime {
+            pool,
+            voices: &no_voices,
+            audio: &audio,
+            glitches: Vec::new(),
+        };
+        let mut rng = PyRandom::from_int(3);
+        let (segs, rep) = resolve_text(
+            "ghost{skip} foo{say=read,trim_start=40} rebuilt{pron=R-IY-B-IH-L-T,trim_end=50} world",
+            &opts,
+            &rt,
+            &mut rng,
+            &|_, _, _| true,
+        )
+        .unwrap();
+
+        assert_eq!(rep.tokens.len(), 4);
+        assert_eq!(rep.tokens[0].status, "skipped");
+        assert_eq!(rep.tokens[1].status, "found");
+        assert_eq!(rep.tokens[1].word, "read");
+        assert_eq!(rep.tokens[1].shown.as_deref(), Some("foo"));
+        assert_eq!(rep.tokens[2].status, "spliced");
+        assert_eq!(rep.tokens[3].status, "found");
+
+        // Segment 0: foo{say=read,trim_start=40} -> trim_start=0.04, trim_end=0.02 (global)
+        assert_eq!(segs[0].subtitle.as_deref(), Some("foo"));
+        assert!((segs[0].trim_start - 0.04).abs() < 1e-9);
+        assert!((segs[0].trim_end - 0.02).abs() < 1e-9);
+
+        // Segments 1..=2: multi-segment splice for rebuilt{pron=...,trim_end=50}
+        assert_eq!(segs.len(), 4);
+        assert_eq!(segs[1].subtitle.as_deref(), Some("rebuilt"));
+        assert_eq!(segs[2].subtitle.as_deref(), Some("rebuilt"));
+        assert!((segs[1].trim_start - 0.015).abs() < 1e-9);
+        assert_eq!(segs[1].trim_end, 0.0);
+        assert_eq!(segs[2].trim_start, 0.0);
+        assert!((segs[2].trim_end - 0.05).abs() < 1e-9);
+
+        // Segment 3: world -> global trim_start/trim_end
+        assert!((segs[3].trim_start - 0.015).abs() < 1e-9);
+        assert!((segs[3].trim_end - 0.02).abs() < 1e-9);
     }
 }

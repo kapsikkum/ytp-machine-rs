@@ -93,6 +93,39 @@
     });
   }
 
+  function toggleSkip() {
+    const nextOn = !primaryTok.fx.skip;
+    updateTokens((tok) => {
+      tok.fx.skip = nextOn || undefined;
+    });
+  }
+
+  function onSayInput(raw: string) {
+    const clean = raw.trim().replace(/\s+/g, '').replace(/[^\w.\-]/g, '');
+    updateTokens((tok) => {
+      tok.fx.say = clean || undefined;
+    });
+  }
+
+  function onPronInput(raw: string) {
+    const clean = raw
+      .replace(/[\s,]+/g, '-')
+      .replace(/[^\w\-]/g, '')
+      .toUpperCase();
+    updateTokens((tok) => {
+      tok.fx.pron = clean || undefined;
+    });
+  }
+
+  function onPronBlur() {
+    const cur = String(primaryTok.fx.pron ?? '').replace(/^-+|-+$/g, '');
+    if (cur !== String(primaryTok.fx.pron ?? '')) {
+      updateTokens((tok) => {
+        tok.fx.pron = cur || undefined;
+      });
+    }
+  }
+
   // ── Per-word recording picker ──────────────────────────────────────────────
   const clipCache = new Map<string, { corpus: string; clips: WordClipChoice[] }>();
   let clipLoading = $state(false);
@@ -331,6 +364,39 @@
       <span class="track"></span>
       backwards
     </label>
+    <button
+      type="button"
+      class="skip-btn"
+      class:on={Boolean(primaryTok.fx.skip)}
+      aria-pressed={Boolean(primaryTok.fx.skip)}
+      title="omit this word from output"
+      onclick={toggleSkip}
+    >
+      skip word
+    </button>
+  </div>
+
+  <div class="row">
+    <span>say as</span>
+    <input
+      type="text"
+      class="fx-input"
+      placeholder="say different word…"
+      value={String(primaryTok.fx.say ?? '')}
+      oninput={(e) => onSayInput(e.currentTarget.value)}
+    />
+  </div>
+
+  <div class="row">
+    <span>phonemes</span>
+    <input
+      type="text"
+      class="fx-input"
+      placeholder="R-IY-B-IH-L-T"
+      value={String(primaryTok.fx.pron ?? '')}
+      oninput={(e) => onPronInput(e.currentTarget.value)}
+      onblur={onPronBlur}
+    />
   </div>
 
   <div>
@@ -440,7 +506,10 @@
   .seg { display: flex; flex-wrap: wrap; gap: .25rem; }
   .seg button { padding: .22rem .5rem; font-size: .7rem; border-radius: 999px; color: var(--muted); }
   .seg button.on { background: var(--yellow); border-color: var(--yellow); color: #000; }
-  .toggles { display: flex; flex-wrap: wrap; gap: .6rem 1.2rem; }
+  .toggles { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem 1.2rem; }
+  .skip-btn { padding: .22rem .55rem; font-size: .72rem; border-radius: 999px; color: var(--muted); margin-left: auto; }
+  .skip-btn.on { background: var(--yellow); border-color: var(--yellow); color: #000; }
+  .fx-input { width: 100%; font-size: .75rem; padding: .26rem .5rem; }
   .glitches { display: flex; flex-wrap: wrap; gap: .3rem; }
   .glitches button { padding: .2rem .5rem; font-size: .72rem; border-radius: 999px; }
   .glitches button.on { border-color: var(--yellow); color: var(--yellow); }

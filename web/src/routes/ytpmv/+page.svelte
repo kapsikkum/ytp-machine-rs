@@ -294,6 +294,8 @@
   }
 
   let liveRestartTimer: ReturnType<typeof setTimeout> | undefined;
+  let voiceRefreshing = false;
+  let voiceRefreshFailed = false;
 
   function cancelLiveRestart(): void {
     if (liveRestartTimer !== undefined) {
@@ -305,11 +307,19 @@
   function scheduleLiveRestart(): void {
     cancelLiveRestart();
     if (!song || (!playing && busy !== 'mix') || paused || busy === 'part') return;
-    if (!o.synth && $selectedVoice && song.analysis.corpus !== $selectedVoice) return;
+    const pendingVoiceRefresh =
+      !o.synth &&
+      Boolean($selectedVoice) &&
+      (voiceRefreshing || (song.analysis.corpus !== $selectedVoice && !voiceRefreshFailed));
+    if (pendingVoiceRefresh) return;
     liveRestartTimer = setTimeout(() => {
       liveRestartTimer = undefined;
       if (!song || (!playing && busy !== 'mix') || paused || busy === 'part') return;
-      if (!o.synth && $selectedVoice && song.analysis.corpus !== $selectedVoice) return;
+      const stillPending =
+        !o.synth &&
+        Boolean($selectedVoice) &&
+        (voiceRefreshing || (song.analysis.corpus !== $selectedVoice && !voiceRefreshFailed));
+      if (stillPending) return;
       mixSig = '';
       playMix(effectiveRangeForStart(playhead));
     }, 60);
@@ -404,6 +414,9 @@
     sampleErrors = {};
     popoverPartId = null;
     popoverAnchor = null;
+    suggestedFor = '';
+    voiceRefreshing = false;
+    voiceRefreshFailed = false;
 
     const next = fromAnalysis(a);
     batchEdit = true;
@@ -532,12 +545,16 @@
       if (!song || !voice || song.analysis.corpus === voice || suggestedFor === voice + song.midiId) return;
       suggestedFor = voice + song.midiId;
       const id = song.midiId;
+      voiceRefreshing = true;
+      voiceRefreshFailed = false;
       status = `finding words in ${voice}…`;
       statusError = false;
       api.ytpmv
         .open(id, voice)
         .then((a) => {
-          if (song?.midiId !== id) return;
+          if (song?.midiId !== id || $selectedVoice !== voice) return;
+          voiceRefreshing = false;
+          voiceRefreshFailed = false;
           const ext = a as MidiAnalysisExt;
           song.analysis = ext;
           for (const pa of ext.parts) {
@@ -551,6 +568,10 @@
           recordChange('page-voice', true);
         })
         .catch((e) => {
+          if (song?.midiId !== id || $selectedVoice !== voice) return;
+          voiceRefreshing = false;
+          voiceRefreshFailed = true;
+          suggestedFor = '';
           status = errorText(e);
           statusError = true;
         });
@@ -586,7 +607,12 @@
       p.pitchInfo = info;
       p.takesCount = Math.max(1, info.takes || 1);
       p.sampleSource = info.source || '';
-      if (info.take !== p.take) p.take = info.take;
+      if (info.take !== p.take) {
+        p.take = info.take;
+        if (!batchEdit && (playing || busy === 'mix') && !paused) {
+          scheduleLiveRestart();
+        }
+      }
       saveProjectNow();
     } catch (e) {
       if (song?.midiId !== midiId || sampleSeq.get(p.id) !== seq) return;
@@ -604,9 +630,14 @@
       setTimeout(() => {
         typingTimers.delete(p.id);
         if (!song || song.midiId !== midiId) return;
+        let unmuted = false;
         if (p.text.trim() && p.mute && !p.base.text) {
           p.mute = false;
           p.visible = true;
+          unmuted = true;
+        }
+        if (unmuted) {
+          recordChange(`${p.id}:text-unmute`, true);
         }
         void refreshSample(p);
       }, 450)
@@ -627,7 +658,7 @@
     syncUndoFlags();
     try {
       const r = await api.ytpmv.part(midiId, id, voice);
-      if (song?.midiId !== midiId) return;
+      if (song?.midiId !== midiId || p.corpus !== choice) return;
       if (!restore) {
         suggest(p, r.recommended, r.settings);
         recordChange(`corpus:${id}`);
@@ -657,6 +688,7 @@
       return;
     }
     const midiId = song.midiId;
+    let applied = false;
     batchEdit = true;
     for (const p of targets) busyParts.add(p.id);
     syncUndoFlags();
@@ -670,6 +702,7 @@
       }
       sampledParts.clear();
       refreshSelectedSample();
+      applied = true;
     } catch (e) {
       status = errorText(e);
       statusError = true;
@@ -677,7 +710,7 @@
       batchEdit = false;
       for (const p of targets) busyParts.delete(p.id);
       syncUndoFlags();
-      if (song?.midiId === midiId) recordChange('bulk-corpus');
+      if (applied && song?.midiId === midiId) recordChange('bulk-corpus');
     }
   }
 
@@ -689,8 +722,9 @@
 
   function clearSolo(): void {
     if (!song) return;
+    const hadSolo = song.parts.some((p) => p.solo);
     for (const p of song.parts) p.solo = false;
-    recordChange('clear-solo', false);
+    recordChange('clear-solo', hadSolo);
   }
 
   function resetParts(): void {
@@ -781,6 +815,7 @@
   }
 
   function pauseMix() {
+    cancelLiveRestart();
     if (!playing) return;
     player.pause();
     playing = false;
@@ -875,6 +910,7 @@
     const abort = new AbortController();
     ctl = abort;
     busy = 'mix';
+    buffering = true;
     status = 'mixing…';
     statusError = false;
     let hadAudio = false;
@@ -956,6 +992,7 @@
       });
       if (token === playToken && busy === 'mix') {
         busy = '';
+        buffering = false;
         if (status === 'mixing…') status = problemStatus;
       }
     } catch (e) {

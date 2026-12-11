@@ -6,6 +6,7 @@
   import RolesPanel from '#lib/components/RolesPanel.svelte';
   import TokensPanel from '#lib/components/TokensPanel.svelte';
   import AuditPanel from '#lib/components/AuditPanel.svelte';
+  import BotsPanel from '#lib/components/BotsPanel.svelte';
   import SettingsPanel from '#lib/components/SettingsPanel.svelte';
 
   const tabs = $derived(
@@ -14,6 +15,7 @@
       { id: 'roles', label: 'roles', perm: 'roles.manage' },
       { id: 'tokens', label: 'tokens', perm: 'tokens.create' },
       { id: 'audit', label: 'audit log', perm: 'audit.view' },
+      { id: 'bots', label: 'bots', perm: 'settings.manage' },
       { id: 'settings', label: 'settings', perm: 'settings.manage' }
     ].filter((t) => $can(t.perm))
   );
@@ -39,6 +41,8 @@
     <TokensPanel />
   {:else if tab === 'audit'}
     <AuditPanel />
+  {:else if tab === 'bots'}
+    <BotsPanel />
   {:else if tab === 'settings'}
     <SettingsPanel />
   {:else}

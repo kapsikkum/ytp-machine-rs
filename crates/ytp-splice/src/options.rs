@@ -56,6 +56,8 @@ pub struct GenerationOptions {
     pub seed: String,
     pub splice_mode: Option<SpliceMode>,
     pub max_units: Option<usize>,
+    pub trim_start_ms: f64,
+    pub trim_end_ms: f64,
 }
 
 impl Default for GenerationOptions {
@@ -154,6 +156,8 @@ impl GenerationOptions {
             seed: text("seed"),
             splice_mode,
             max_units,
+            trim_start_ms: num("trim_start_ms", 0.0, 0.0, 150.0),
+            trim_end_ms: num("trim_end_ms", 0.0, 0.0, 150.0),
         }
     }
 
@@ -186,6 +190,12 @@ impl GenerationOptions {
         if let Some(u) = self.max_units {
             v["max_units"] = json!(u);
         }
+        if self.trim_start_ms > 0.0 {
+            v["trim_start_ms"] = json!(self.trim_start_ms);
+        }
+        if self.trim_end_ms > 0.0 {
+            v["trim_end_ms"] = json!(self.trim_end_ms);
+        }
         v
     }
 }
@@ -197,7 +207,8 @@ mod tests {
     #[test]
     fn clamps_and_defaults() {
         let o = GenerationOptions::from_json(&json!({
-            "speed": 9, "pitch": "x", "word_gap": -1, "phrases": 0, "seed": "a b/c.d", "chaos": 0.5
+            "speed": 9, "pitch": "x", "word_gap": -1, "phrases": 0, "seed": "a b/c.d", "chaos": 0.5,
+            "trim_start_ms": -10, "trim_end_ms": 999
         }));
         assert_eq!(o.speed, 2.0);
         assert_eq!(o.pitch, 0.0);
@@ -206,6 +217,13 @@ mod tests {
         assert!(o.clean_takes);
         assert_eq!(o.seed, "abc.d");
         assert_eq!(o.chaos, 0.5);
+        assert_eq!(o.trim_start_ms, 0.0);
+        assert_eq!(o.trim_end_ms, 150.0);
+        assert_eq!(GenerationOptions::default().trim_start_ms, 0.0);
+        assert_eq!(GenerationOptions::default().trim_end_ms, 0.0);
+        let j = o.to_json();
+        assert!(j.get("trim_start_ms").is_none());
+        assert_eq!(j["trim_end_ms"], 150.0);
     }
 
     #[test]

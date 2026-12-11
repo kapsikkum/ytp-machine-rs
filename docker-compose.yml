@@ -1,17 +1,23 @@
 services:
   ytp-machine:
-    build: .
+    image: ghcr.io/kapsikkum/ytp-machine-rs:latest
+    # build: .  # Uncomment to build locally instead of pulling from GHCR
     ports:
       - "8765:8765"
     volumes:
       - ytp_data:/data
+      # - /path/to/data:/app/data         # Alternative in-place Python data-server mount
+      # - /path/to/corpus:/corpus:ro      # Auto-seeds when no corpus is installed yet
+      # - /path/to/packs:/packs:ro        # Auto-installs .tar.zst corpus packs on startup
     restart: unless-stopped
     # Optional server configuration (see `ytp-machine serve --help`):
     # environment:
-    #   YTP_JOB_WORKERS: "2"       # Max concurrent render jobs across all users (default: 2)
-    #   YTP_CLIP_CACHE_MB: "500"   # Cut-clip cache size cap in MB; 0 disables (default: 500)
-    #   YTP_TRUST_PROXY: "true"    # Trust X-Forwarded-For / X-Forwarded-Host behind a reverse proxy
-    #   YTP_SECURE_COOKIES: "true" # Always mark session cookies Secure (when behind HTTPS)
+    #   YTP_JOB_WORKERS: "2"                  # Max concurrent render jobs across all users (default: 2)
+    #   YTP_CLIP_CACHE_MB: "500"              # Cut-clip cache size cap in MB; 0 disables (default: 500)
+    #   YTP_TRUST_PROXY: "true"               # Trust X-Forwarded-For / X-Forwarded-Host behind a reverse proxy
+    #   YTP_SECURE_COOKIES: "true"            # Always mark session cookies Secure (when behind HTTPS)
+    #   MRS_CORPUS: "michael-rosen"           # Default corpus slug (also YTP_DEFAULT_CORPUS)
+    #   YTP_SYNTH_URL: "http://synth:8766"    # External neural TTS worker URL (e.g. RVC / Qwen3-TTS)
 
 volumes:
   ytp_data:

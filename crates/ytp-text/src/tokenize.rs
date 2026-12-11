@@ -442,13 +442,18 @@ pub struct Fx {
     pub glitch: Vec<String>,
     pub boom: bool,
     pub vocode: bool,
+    pub skip: bool,
     pub voice: Option<String>,
     pub clip: Option<i64>,
     pub emph: Option<String>,
+    pub say: Option<String>,
+    pub pron: Option<String>,
     pub pause: Option<f64>,
     pub rate: Option<f64>,
     pub pitch: Option<f64>,
     pub vol: Option<f64>,
+    pub trim_start: Option<f64>,
+    pub trim_end: Option<f64>,
 }
 
 impl Fx {
@@ -470,6 +475,9 @@ impl Fx {
         if self.vocode {
             m.insert("vocode".into(), json!(true));
         }
+        if self.skip {
+            m.insert("skip".into(), json!(true));
+        }
         if let Some(v) = &self.voice {
             m.insert("voice".into(), json!(v));
         }
@@ -479,11 +487,19 @@ impl Fx {
         if let Some(v) = &self.emph {
             m.insert("emph".into(), json!(v));
         }
+        if let Some(v) = &self.say {
+            m.insert("say".into(), json!(v));
+        }
+        if let Some(v) = &self.pron {
+            m.insert("pron".into(), json!(v));
+        }
         for (k, v) in [
             ("pause", self.pause),
             ("rate", self.rate),
             ("pitch", self.pitch),
             ("vol", self.vol),
+            ("trim_start", self.trim_start),
+            ("trim_end", self.trim_end),
         ] {
             if let Some(v) = v {
                 m.insert(k.into(), json!(v));
@@ -518,6 +534,8 @@ pub fn parse_fx(body: &str) -> Fx {
             fx.boom = true;
         } else if key == "vocode" && val.is_empty() {
             fx.vocode = true;
+        } else if key == "skip" && val.is_empty() {
+            fx.skip = true;
         } else if (key == "v" || key == "voice") && !val.trim().is_empty() {
             let v: String = val
                 .trim()
@@ -530,10 +548,37 @@ pub fn parse_fx(body: &str) -> Fx {
             fx.clip = val.trim().parse().ok();
         } else if key == "emph" && ["reduced", "moderate", "strong"].contains(&val.trim()) {
             fx.emph = Some(val.trim().to_string());
+        } else if key == "say" && !val.trim().is_empty() {
+            let v: String = val
+                .trim()
+                .chars()
+                .filter(|&c| is_word_char(c) || c == '\'')
+                .take(64)
+                .collect::<String>()
+                .to_lowercase();
+            if !v.is_empty() {
+                fx.say = Some(v);
+            }
+        } else if key == "pron" && !val.trim().is_empty() {
+            let phones: Vec<String> = val
+                .trim()
+                .split(|c: char| c.is_whitespace() || c == '-')
+                .map(|p| {
+                    p.chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .collect::<String>()
+                        .to_ascii_uppercase()
+                })
+                .filter(|p| !p.is_empty())
+                .collect();
+            if !phones.is_empty() {
+                fx.pron = Some(phones.join(" "));
+            }
         } else if let Some((lo, hi)) = match key {
             "pause" => Some((0.0, 3.0)),
             "rate" => Some((0.5, 2.0)),
             "pitch" | "vol" => Some((-12.0, 12.0)),
+            "trim_start" | "trim_end" => Some((0.0, 150.0)),
             _ => None,
         } {
             if let Ok(v) = val.trim().parse::<f64>() {
@@ -542,7 +587,9 @@ pub fn parse_fx(body: &str) -> Fx {
                     "pause" => fx.pause = Some(v),
                     "rate" => fx.rate = Some(v),
                     "pitch" => fx.pitch = Some(v),
-                    _ => fx.vol = Some(v),
+                    "vol" => fx.vol = Some(v),
+                    "trim_start" => fx.trim_start = Some(v),
+                    _ => fx.trim_end = Some(v),
                 }
             }
         }
@@ -561,7 +608,12 @@ pub struct EffectiveFx {
     pub glitch: Vec<String>,
     pub boom: bool,
     pub vocode: bool,
+    pub skip: bool,
     pub voice: Option<String>,
+    pub say: Option<String>,
+    pub pron: Option<String>,
+    pub trim_start: Option<f64>,
+    pub trim_end: Option<f64>,
 }
 
 impl EffectiveFx {
@@ -602,7 +654,12 @@ pub fn effective_fx(fx: &Fx) -> EffectiveFx {
     out.glitch = fx.glitch.clone();
     out.boom = fx.boom;
     out.vocode = fx.vocode;
+    out.skip = fx.skip;
     out.voice = fx.voice.clone().filter(|v| !v.is_empty());
+    out.say = fx.say.clone().filter(|v| !v.is_empty());
+    out.pron = fx.pron.clone().filter(|v| !v.is_empty());
+    out.trim_start = fx.trim_start;
+    out.trim_end = fx.trim_end;
     out
 }
 
@@ -668,14 +725,48 @@ fn ends_sentence(token: &str) -> bool {
     lazy_re!(r#"[.!?]["')\]]*\z"#).is_match(token)
 }
 
+fn split_tokens_preserving_fx(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let len = text.len();
+    let mut i = 0;
+    while i < len {
+        while i < len && text[i..].chars().next().unwrap().is_whitespace() {
+            i += text[i..].chars().next().unwrap().len_utf8();
+        }
+        if i >= len {
+            break;
+        }
+        let start = i;
+        while i < len {
+            let ch = text[i..].chars().next().unwrap();
+            if ch.is_whitespace() {
+                break;
+            }
+            if ch == '{' && i > start {
+                if let Some(rel) =
+                    text[i + 1..].find(|c: char| c == '}' || c == '{' || c == '\n' || c == '\r')
+                {
+                    if text.as_bytes()[i + 1 + rel] == b'}' {
+                        i += 1 + rel + 1;
+                        continue;
+                    }
+                }
+            }
+            i += ch.len_utf8();
+        }
+        out.push(&text[start..i]);
+    }
+    out
+}
+
 /// Every word to say, with everything the markup says about it.
 pub fn tokenize_full(text: &str, lex: &dyn Lexicon) -> Vec<Token> {
-    let fx_re = lazy_re!(r#"\A(.*?)\{([\w=.,+\- ]*)\}([.,!?;:"')\]]*)\z"#);
+    let fx_re = lazy_re!(r#"\A(.*?)\{([\w=.,+\- ']*)\}([.,!?;:"')\]]*)\z"#);
     let mark_re = lazy_re!(r#"\A(.*?)\^([+-]?[0-9]{1,2}|[A-Ga-g][#b]?-?[0-9])([.,!?;:"')\]]*)\z"#);
     let rev_re = lazy_re!(r#"\A~(.+?)~([.!?"')\]]*)\z"#);
     let noise_re = lazy_re!(r"\A\*([A-Za-z]+)\*[.!?]*\z");
     let mut out: Vec<Token> = Vec::new();
-    for token in text.split_whitespace() {
+    for token in split_tokens_preserving_fx(text) {
         let mut token = token.to_string();
         let mut fx = Fx::default();
         if let Some(m) = fx_re.captures(&token) {
@@ -789,4 +880,48 @@ pub fn tokenize_marked(text: &str, lex: &dyn Lexicon) -> Vec<(String, bool, bool
         .into_iter()
         .map(|t| (t.word, t.ends, t.noise, t.reverse))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_fx_trim_skip_say_pron() {
+        let fx = parse_fx("trim_start=-5,trim_end=250,skip,say=Don't,pron=R-IY-B-IH-L-T");
+        assert!(!fx.is_empty());
+        assert_eq!(fx.trim_start, Some(0.0));
+        assert_eq!(fx.trim_end, Some(150.0));
+        assert!(fx.skip);
+        assert_eq!(fx.say.as_deref(), Some("don't"));
+        assert_eq!(fx.pron.as_deref(), Some("R IY B IH L T"));
+
+        let fx_spaces = parse_fx("pron=r iy b ih l t");
+        assert_eq!(fx_spaces.pron.as_deref(), Some("R IY B IH L T"));
+
+        let eff = effective_fx(&fx);
+        assert!(!eff.is_empty());
+        assert_eq!(eff.trim_start, Some(0.0));
+        assert_eq!(eff.trim_end, Some(150.0));
+        assert!(eff.skip);
+        assert_eq!(eff.say.as_deref(), Some("don't"));
+        assert_eq!(eff.pron.as_deref(), Some("R IY B IH L T"));
+    }
+
+    #[test]
+    fn tokenize_full_preserves_fx_with_spaces_and_apostrophe() {
+        let toks = tokenize_full(
+            "rebuilt{pron=R IY B IH L T,trim_start=25} foo{say=it's,trim_end=30} bar{skip}",
+            &NoLexicon,
+        );
+        assert_eq!(toks.len(), 3);
+        assert_eq!(toks[0].word, "rebuilt");
+        assert_eq!(toks[0].fx.pron.as_deref(), Some("R IY B IH L T"));
+        assert_eq!(toks[0].fx.trim_start, Some(25.0));
+        assert_eq!(toks[1].word, "foo");
+        assert_eq!(toks[1].fx.say.as_deref(), Some("it's"));
+        assert_eq!(toks[1].fx.trim_end, Some(30.0));
+        assert_eq!(toks[2].word, "bar");
+        assert!(toks[2].fx.skip);
+    }
 }

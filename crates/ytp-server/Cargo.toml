@@ -4,7 +4,26 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+description.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
 build = "build.rs"
+
+[package.metadata.deb]
+name = "ytp-machine"
+maintainer = "kapsikkum <kapsikkum@users.noreply.github.com>"
+copyright = "2026, kapsikkum"
+license-file = ["../../LICENSE", "0"]
+depends = "ffmpeg, curl, ca-certificates, libssl3 | libssl3t64"
+section = "video"
+priority = "optional"
+assets = [
+    ["../../target/release/ytp-machine", "usr/bin/ytp-machine", "755"],
+    ["../../packaging/ytp-machine.service", "lib/systemd/system/ytp-machine.service", "644"],
+    ["../../README.md", "usr/share/doc/ytp-machine/README.md", "644"],
+]
+systemd-units = { enable = false, start = false }
 
 [lib]
 path = "src/lib.rs"

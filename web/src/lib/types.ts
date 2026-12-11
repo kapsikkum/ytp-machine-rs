@@ -342,16 +342,64 @@ export interface EncoderReport {
 export interface BotStatus {
   platform: 'matrix' | 'discord';
   enabled: boolean;
+  running?: boolean;
   connected: boolean;
   last_error: string | null;
   since: string | null;
   detail: Record<string, unknown>;
 }
 
-export interface BotsReport {
-  service_user: string | null;
-  bots: BotStatus[];
+export interface BotServiceUserState {
+  exists: boolean;
+  disabled: boolean;
+  roles: string[];
 }
+
+export interface MatrixBotConfig {
+  enabled: boolean;
+  homeserver: string;
+  user: string;
+  device_name: string;
+  prefix: string;
+  rooms: string[];
+  users: string[];
+  admins: string[];
+  cooldown_secs: number;
+  has_password: boolean;
+  has_token: boolean;
+  has_session: boolean;
+}
+
+export interface DiscordBotConfig {
+  enabled: boolean;
+  prefix: string;
+  prefix_commands: boolean;
+  message_content: boolean;
+  guilds: number[];
+  channels: number[];
+  users: number[];
+  roles: string[];
+  has_token: boolean;
+}
+
+export interface BotsConfig {
+  service_user: string;
+  default_role: string;
+  prefix: string;
+  mv_max_seconds: number;
+  public_url: string | null;
+  matrix: MatrixBotConfig;
+  discord: DiscordBotConfig;
+}
+
+export interface BotsResponse {
+  service_user: string | null;
+  service_user_state?: BotServiceUserState;
+  bots: BotStatus[];
+  config?: BotsConfig;
+}
+
+export type BotsReport = BotsResponse;
 
 /** A project share (`GET /api/projects/:id/shares`). */
 export interface Share {

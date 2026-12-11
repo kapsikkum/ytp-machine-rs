@@ -231,6 +231,11 @@ pub fn api(state: &AppState) -> (Router<AppState>, Vec<RouteSpec>) {
         .get("/api/admin/audit", Perm(AuditView), admin::audit)
         .get("/api/admin/encoders", Perm(SettingsManage), encode::encoders)
         .get("/api/admin/bots", Perm(SettingsManage), crate::bots::status)
+        .put("/api/admin/bots/config", Perm(SettingsManage), crate::bots::update_config)
+        .post("/api/admin/bots/service-user", Perm(UsersManage), crate::bots::ensure_service_user)
+        .post("/api/admin/bots/{platform}/start", Perm(SettingsManage), crate::bots::start_handler)
+        .post("/api/admin/bots/{platform}/stop", Perm(SettingsManage), crate::bots::stop_handler)
+        .post("/api/admin/bots/{platform}/restart", Perm(SettingsManage), crate::bots::restart_handler)
         .get("/api/admin/settings", Perm(SettingsManage), admin::get_settings)
         .patch("/api/admin/settings", Perm(SettingsManage), admin::update_settings)
         // tokens

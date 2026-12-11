@@ -1,0 +1,212 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - run: npm ci
+      - run: npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-build
+          path: web/build
+
+  linux-packages:
+    needs: web
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev ffmpeg file fuse libfuse2
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-build
+          path: web/build
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            CARGO_VER="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+            VER="${CARGO_VER}-dev.${GITHUB_SHA::7}"
+          fi
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        run: cargo build --release -p ytp-server --locked
+
+      - name: Package .tar.gz
+        run: |
+          VER="${{ steps.ver.outputs.ver }}"
+          mkdir -p dist
+          STAGE="dist/ytp-machine-${VER}-linux-x86_64"
+          mkdir -p "$STAGE"
+          cp target/release/ytp-machine README.md LICENSE "$STAGE/"
+          tar -C dist -czf "dist/ytp-machine-${VER}-linux-x86_64.tar.gz" "ytp-machine-${VER}-linux-x86_64"
+          rm -rf "$STAGE"
+
+      - name: Package .deb
+        run: |
+          VER="${{ steps.ver.outputs.ver }}"
+          cargo install cargo-deb --locked
+          cargo deb -p ytp-server --no-build \
+            --deb-version "${VER}" \
+            --maintainer "kapsikkum <kapsikkum@users.noreply.github.com>" \
+            --section "video" \
+            --output "dist/ytp-machine_${VER}_amd64.deb"
+
+      - name: Package AppImage
+        run: |
+          VER="${{ steps.ver.outputs.ver }}"
+          APPDIR="$(pwd)/AppDir"
+          mkdir -p "${APPDIR}/usr/bin"
+          cp target/release/ytp-machine "${APPDIR}/usr/bin/ytp-machine"
+          cp packaging/appimage/ytp-machine.desktop "${APPDIR}/ytp-machine.desktop"
+          cp packaging/appimage/ytp-machine.svg "${APPDIR}/ytp-machine.svg"
+          cp packaging/appimage/AppRun "${APPDIR}/AppRun"
+          chmod +x "${APPDIR}/AppRun" "${APPDIR}/usr/bin/ytp-machine"
+          curl -fsSL -o /tmp/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+          chmod +x /tmp/appimagetool
+          APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 /tmp/appimagetool \
+            "${APPDIR}" "dist/ytp-machine-${VER}-x86_64.AppImage"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.AppImage
+
+  windows-package:
+    needs: web
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-build
+          path: web/build
+
+      - name: Determine version
+        id: ver
+        shell: bash
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            CARGO_VER="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+            VER="${CARGO_VER}-dev.${GITHUB_SHA::7}"
+          fi
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        run: cargo build --release -p ytp-server --locked
+
+      - name: Package Windows .exe and .zip
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.ver }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/ytp-machine.exe "dist/ytp-machine-$ver-windows-x86_64.exe"
+          $stage = "dist/ytp-machine-$ver-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/ytp-machine.exe, README.md, LICENSE $stage/
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/ytp-machine-$ver-windows-x86_64.zip" -Force
+          Remove-Item -Recurse -Force $stage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-windows-x86_64
+          path: |
+            dist/*.exe
+            dist/*.zip
+
+  docker:
+    needs: web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        if: github.event_name == 'push'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: ${{ github.event_name == 'push' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    needs: [linux-packages, windows-package, docker]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

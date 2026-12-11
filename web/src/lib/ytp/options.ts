@@ -104,6 +104,26 @@ export const SLIDERS: SliderDef[] = [
     hint: 'Type a letter several times — loooong — and it is held this much longer for every extra one.'
   },
   {
+    key: 'trim_start_ms',
+    name: 'trim starts',
+    min: 0,
+    max: 150,
+    step: 5,
+    def: 0,
+    fmt: (v) => `${Math.round(v)} ms`,
+    hint: 'cut word beginnings later'
+  },
+  {
+    key: 'trim_end_ms',
+    name: 'trim ends',
+    min: 0,
+    max: 150,
+    step: 5,
+    def: 0,
+    fmt: (v) => `${Math.round(v)} ms`,
+    hint: 'cut word ends earlier'
+  },
+  {
     key: 'sing_amount',
     name: 'tune strength',
     min: 0,
@@ -241,7 +261,7 @@ export function serializeYtpOptions(opts: Options, extraSeed = ''): Record<strin
 // ── Per-word markup & token preview ───────────────────────────────────────────
 
 export interface FxSliderDef {
-  key: 'pause' | 'rate' | 'pitch' | 'vol' | 'note';
+  key: 'pause' | 'rate' | 'pitch' | 'vol' | 'trim_start' | 'trim_end' | 'note';
   name: string;
   min: number;
   max: number;
@@ -254,7 +274,9 @@ export const FX_SLIDERS: FxSliderDef[] = [
   { key: 'pause', name: 'pause after', min: -0.05, max: 3, step: 0.05, neutral: -0.05, fmt: (v) => (v < 0 ? 'the usual gap' : `${v.toFixed(2)} s`) },
   { key: 'rate', name: 'speed', min: 0.5, max: 2, step: 0.05, neutral: 1, fmt: (v) => `${v.toFixed(2)}×` },
   { key: 'pitch', name: 'pitch', min: -12, max: 12, step: 1, neutral: 0, fmt: (v) => (v === 0 ? 'as recorded' : `${v > 0 ? '+' : ''}${v} semitones`) },
-  { key: 'vol', name: 'volume', min: -12, max: 12, step: 1, neutral: 0, fmt: (v) => (v === 0 ? 'as recorded' : `${v > 0 ? '+' : ''}${v} dB`) }
+  { key: 'vol', name: 'volume', min: -12, max: 12, step: 1, neutral: 0, fmt: (v) => (v === 0 ? 'as recorded' : `${v > 0 ? '+' : ''}${v} dB`) },
+  { key: 'trim_start', name: 'trim start', min: 0, max: 150, step: 5, neutral: 0, fmt: (v) => `${Math.round(v)} ms` },
+  { key: 'trim_end', name: 'trim end', min: 0, max: 150, step: 5, neutral: 0, fmt: (v) => `${Math.round(v)} ms` }
 ];
 
 export const NOTE_SLIDER: FxSliderDef = {
@@ -331,10 +353,15 @@ export function splitTok(tok: string): ParsedToken {
       const key = k.trim();
       if (!key) continue;
       if (v === undefined) fx[key] = true;
-      else if (key === 'emph' || key === 'v' || key === 'voice') fx[key] = v.trim();
       else {
-        const num = Number(v);
-        fx[key] = Number.isFinite(num) ? num : v.trim();
+        const trimmed = v.trim();
+        if (!trimmed) continue;
+        if (key === 'emph' || key === 'v' || key === 'voice' || key === 'say' || key === 'pron') {
+          fx[key] = key === 'pron' ? trimmed.replace(/\s+/g, '-') : trimmed;
+        } else {
+          const num = Number(trimmed);
+          fx[key] = Number.isFinite(num) ? num : trimmed;
+        }
       }
     }
   }
@@ -355,8 +382,12 @@ export function splitTok(tok: string): ParsedToken {
 
 export function joinTok({ base, note, fx, punct }: ParsedToken): string {
   const body = Object.entries(fx)
-    .filter(([, v]) => v !== undefined && v !== null && v !== false)
-    .map(([k, v]) => (v === true ? k : `${k}=${v}`))
+    .filter(([, v]) => v !== undefined && v !== null && v !== false && v !== '')
+    .map(([k, v]) => {
+      if (v === true) return k;
+      const val = k === 'pron' ? String(v).trim().replace(/\s+/g, '-') : v;
+      return `${k}=${val}`;
+    })
     .join(',');
   return `${base}${note ? `^${note}` : ''}${body ? `{${body}}` : ''}${punct}`;
 }
