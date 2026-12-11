@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -47,7 +47,7 @@ fn brightness(since: f64, dur: f64, flash: bool, dim: bool) -> f64 {
     }
 }
 
-pub fn tile_state(takes: &[Frames], hits: &[Hit], starts: &[f64], t: f64, flash: bool, dim: bool) -> TileState {
+pub fn tile_state(takes: &[Arc<Frames>], hits: &[Hit], starts: &[f64], t: f64, flash: bool, dim: bool) -> TileState {
     let Some(i) = last_started(starts, t) else {
         return TileState { take: 0, frame: 0, flip: false, brightness: if dim { 0.35 } else { 1.0 } };
     };
@@ -66,7 +66,7 @@ fn brightness_q8(k: f64) -> u32 {
 }
 
 /// Draw `state` into the canvas rectangle `cell`.
-fn draw_tile(canvas: &mut [u8], cw: usize, cell: (usize, usize, usize, usize), takes: &[Frames], state: &TileState) {
+fn draw_tile(canvas: &mut [u8], cw: usize, cell: (usize, usize, usize, usize), takes: &[Arc<Frames>], state: &TileState) {
     let (x0, y0, w, h) = cell;
     let img = takes[state.take].frame(state.frame);
     let scale_q8 = brightness_q8(state.brightness);
@@ -137,7 +137,7 @@ fn filter_chain(prep: &Prepared, font: Option<&str>) -> String {
         vf.push(format!("scale={out_w}:{out_h}:flags=bilinear"));
     }
     if let (true, Some(font)) = (prep.opts.labels, font) {
-        let f = font.replace('\\', "/").replace(':', "\\:");
+        let f = font.replace('\\', "/").replace(':', "\\:").replace('\'', "'\\''");
         for t in &prep.tiles {
             let (x, y, _w, lh) = t.out_cell;
             let text = escape_label(prep.settings[&t.id].text.as_deref().unwrap_or(""));
@@ -159,7 +159,7 @@ fn load_frames(
     env: &Env,
     progress: Progress,
     needed: Option<&HashSet<(String, usize)>>,
-) -> Result<HashMap<String, Vec<Frames>>> {
+) -> Result<HashMap<String, Vec<Arc<Frames>>>> {
     let jobs: Vec<(&Tile, usize)> = prep
         .tiles
         .iter()
@@ -168,7 +168,7 @@ fn load_frames(
         .collect();
     let total = jobs.len();
     let done = AtomicUsize::new(0);
-    let results: Mutex<Vec<Option<Result<Frames>>>> = Mutex::new((0..total).map(|_| None).collect());
+    let results: Mutex<Vec<Option<Result<Arc<Frames>>>>> = Mutex::new((0..total).map(|_| None).collect());
     let next = AtomicUsize::new(0);
     let cover = prep.opts.cover;
     std::thread::scope(|s| {
@@ -182,31 +182,60 @@ fn load_frames(
                 let (_, _, w, h) = tile.cell;
                 if needed.is_some_and(|n| !n.contains(&(tile.id.clone(), k))) {
                     // A take nothing in the window plays: a black stand-in keeps the indices.
-                    done.fetch_add(1, Ordering::Relaxed);
-                    results.lock().unwrap()[i] = Some(Ok(Frames { n: 1, w, h, data: vec![0; w * h * 3] }));
+                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    let r = if progress("tiles", n, total) {
+                        Ok(Arc::new(Frames { n: 1, w, h, data: vec![0; w * h * 3] }))
+                    } else {
+                        Err(Error::Cancelled)
+                    };
+                    results.lock().unwrap()[i] = Some(r);
                     continue;
                 }
                 let (_, _, ow, oh) = tile.out_cell;
                 let pixel_aspect = (ow as f64 / w as f64) / (oh as f64 / h as f64);
                 let keep = || progress("tiles", done.load(Ordering::Relaxed), total);
                 let r = prep.sample_of[&tile.id][k].frames(env, w, h, cover, pixel_aspect, &keep);
-                done.fetch_add(1, Ordering::Relaxed);
+                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                let r = match r {
+                    Ok(_) if !progress("tiles", n, total) => Err(Error::Cancelled),
+                    other => other,
+                };
                 results.lock().unwrap()[i] = Some(r);
             });
         }
     });
-    let mut out: HashMap<String, Vec<Frames>> = HashMap::new();
+    let mut out: HashMap<String, Vec<Arc<Frames>>> = HashMap::new();
     for ((tile, _), r) in jobs.iter().zip(results.into_inner().unwrap()) {
         out.entry(tile.id.clone()).or_default().push(r.expect("every job ran")?);
     }
     Ok(out)
 }
 
-/// Encode the picture and the mix: the master first (`<out>.master.mp4`, H.264
-/// + AAC), then the final file through `web-default`.
+/// Whether `render_video` needs a separate second pass through `finish_encode`.
 ///
-/// Keeping the master means a finished song can be re-encoded to another
-/// preset later without playing every note again.
+/// Single-pass encodes straight to `out` when `encoder` is `None` or its
+/// `web-default` preset matches the built-in default (which needs no resize or
+/// fps change because `prep.out_size` and `FPS` are already exact).
+fn needs_finish_encode(prep: &Prepared, encoder: Option<&ytp_encode::Encoder>, preview: bool) -> bool {
+    if preview {
+        return false;
+    }
+    let Some(enc) = encoder else {
+        return false;
+    };
+    let builtin = ytp_encode::PresetSet::builtin().get("web-default");
+    let current = enc.presets().get("web-default");
+    match (builtin, current) {
+        (Some(b), Some(c)) if b == c => prep.out_size.0 > 1920 || prep.out_size.1 > 1080,
+        _ => true,
+    }
+}
+
+/// Encode the picture and the mix.
+///
+/// Encodes in a single pass directly to `out` by default; only writes a
+/// `<out>.master.mp4` and runs `finish_encode` when a customized `web-default`
+/// preset requires a second pass.
 pub fn render_video(
     prep: &Prepared,
     mixed: &Mixed,
@@ -241,6 +270,29 @@ fn takes_in_window(prep: &Prepared, mixed: &Mixed) -> HashSet<(String, usize)> {
     needed
 }
 
+fn push_single_pass_video_args(cmd: &mut Command, encoder: Option<&ytp_encode::Encoder>, retro: bool) {
+    if !retro {
+        if let Some(hw) = encoder.and_then(|e| e.hardware().preferred_h264()) {
+            match hw {
+                "h264_nvenc" => {
+                    cmd.args(["-c:v", "h264_nvenc", "-preset", "p4", "-tune", "hq", "-rc", "vbr", "-cq", "23", "-b:v", "0"]);
+                    return;
+                }
+                "h264_qsv" => {
+                    cmd.args(["-c:v", "h264_qsv", "-preset", "veryfast", "-global_quality", "23"]);
+                    return;
+                }
+                "h264_amf" => {
+                    cmd.args(["-c:v", "h264_amf", "-rc", "cqp", "-qp_i", "23", "-qp_p", "23", "-qp_b", "23"]);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", if retro { "18" } else { "23" }]);
+}
+
 fn render_frames(
     prep: &Prepared,
     mixed: &Mixed,
@@ -254,8 +306,8 @@ fn render_frames(
     let (cw, ch) = prep.canvas;
     let screen_name = prep.opts.screen();
     let retro = screen_name != "none";
-    // A preview is written straight to `out`; a render makes a master first.
-    let master = if preview { out.to_path_buf() } else { ytp_media::master_path(out) };
+    let needs_finish = needs_finish_encode(prep, encoder, preview);
+    let target = if needs_finish { ytp_media::master_path(out) } else { out.to_path_buf() };
     say(progress, "tiles", 0, 1)?;
     let needed = preview.then(|| takes_in_window(prep, mixed));
     let frames_of = load_frames(prep, env, progress, needed.as_ref())?;
@@ -267,7 +319,7 @@ fn render_frames(
     std::fs::write(&wav_path, mixed.wav()).map_err(|e| Error::Internal(format!("cannot write the mix: {e}")))?;
     let cleanup = |e: Error| {
         let _ = std::fs::remove_file(&wav_path);
-        let _ = std::fs::remove_file(&master);
+        let _ = std::fs::remove_file(&target);
         let _ = std::fs::remove_file(out);
         e
     };
@@ -279,11 +331,14 @@ fn render_frames(
     if preview {
         cmd.args(["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "25", "-crf", "30"]);
         cmd.args(["-c:a", "aac", "-b:a", "96k", "-ar", &crate::SR.to_string(), "-ac", "2", "-shortest", "-movflags", "+faststart"]);
-    } else {
+    } else if needs_finish {
         cmd.args(["-c:v", "libx264", "-preset", "veryfast", "-crf", if retro { "16" } else { "23" }]);
         cmd.args(["-c:a", "aac", "-b:a", "192k", "-ar", &crate::SR.to_string(), "-ac", "2", "-shortest", "-movflags", "+faststart"]);
+    } else {
+        push_single_pass_video_args(&mut cmd, encoder, retro);
+        cmd.args(["-c:a", "aac", "-b:a", "192k", "-ar", &crate::SR.to_string(), "-ac", "2", "-shortest", "-movflags", "+faststart"]);
     }
-    cmd.arg(&master);
+    cmd.arg(&target);
     cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -318,15 +373,17 @@ fn render_frames(
             next_batch: usize,
             active_batches: usize,
             ready: BTreeMap<usize, Vec<Arc<Vec<u8>>>>,
+            stop: bool,
+            cancelled: bool,
         }
         let queue = Mutex::new(Queue {
             next_batch: 0,
             active_batches: 0,
             ready: BTreeMap::new(),
+            stop: false,
+            cancelled: false,
         });
         let cv = Condvar::new();
-        let stop = AtomicBool::new(false);
-        let cancelled = AtomicBool::new(false);
         let frames_done = AtomicUsize::new(0);
         let pool: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -340,7 +397,7 @@ fn render_frames(
                             if let Some(b) = q.ready.remove(&want) {
                                 break Some(b);
                             }
-                            if stop.load(Ordering::Relaxed) {
+                            if q.stop {
                                 break None;
                             }
                             q = cv.wait(q).unwrap();
@@ -349,10 +406,10 @@ fn render_frames(
                     let Some(batch) = batch else {
                         break;
                     };
+                    let mut write_err = false;
                     for frame in batch {
                         if stdin.write_all(&frame).is_err() {
-                            stop.store(true, Ordering::Relaxed);
-                            cv.notify_all();
+                            write_err = true;
                             break;
                         }
                         if let Ok(buf) = Arc::try_unwrap(frame) {
@@ -362,13 +419,18 @@ fn render_frames(
                             }
                         }
                     }
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
                     let mut q = queue.lock().unwrap();
                     q.active_batches = q.active_batches.saturating_sub(1);
+                    if write_err {
+                        q.stop = true;
+                        cv.notify_all();
+                        break;
+                    }
                     cv.notify_all();
                 }
+                let mut q = queue.lock().unwrap();
+                q.stop = true;
+                cv.notify_all();
             });
 
             for _ in 0..workers {
@@ -380,10 +442,11 @@ fn render_frames(
                     loop {
                         let b = {
                             let mut q = queue.lock().unwrap();
-                            while q.active_batches >= max_in_flight && !stop.load(Ordering::Relaxed) {
+                            while q.active_batches >= max_in_flight && !q.stop {
                                 q = cv.wait(q).unwrap();
                             }
-                            if stop.load(Ordering::Relaxed) || q.next_batch >= num_batches {
+                            if q.stop || q.next_batch >= num_batches {
+                                cv.notify_all();
                                 break;
                             }
                             let b = q.next_batch;
@@ -394,13 +457,15 @@ fn render_frames(
                         let f0 = b * batch_len;
                         let f1 = (f0 + batch_len).min(n_frames);
                         let mut batch_out = Vec::with_capacity(f1 - f0);
+                        let mut aborted = false;
 
                         for f in f0..f1 {
-                            if stop.load(Ordering::Relaxed) {
+                            if queue.lock().unwrap().stop {
+                                aborted = true;
                                 break;
                             }
                             let t = prep.t_from + f as f64 / FPS as f64;
-                            let mut moved = !prep.chip_parts.is_empty();
+                            let mut moved = false;
                             for (i, tile) in prep.tiles.iter().enumerate() {
                                 let (x0, y0, tw, th) = tile.cell;
                                 let hits = mixed.hits.get(&tile.id).unwrap_or(&empty);
@@ -415,6 +480,7 @@ fn render_frames(
                                         canvas[((y0 + row) * cw + x0) * 3..][..w * 3]
                                             .copy_from_slice(&img[row * w * 3..(row + 1) * w * 3]);
                                     }
+                                    moved = true;
                                     continue;
                                 }
                                 let Some(takes) = frames_of.get(&tile.id) else { continue };
@@ -446,18 +512,22 @@ fn render_frames(
 
                             let done = frames_done.fetch_add(1, Ordering::Relaxed) + 1;
                             if done.is_multiple_of(25) && !progress("frames", done.min(n_frames), n_frames) {
-                                cancelled.store(true, Ordering::Relaxed);
-                                stop.store(true, Ordering::Relaxed);
+                                let mut q = queue.lock().unwrap();
+                                q.cancelled = true;
+                                q.stop = true;
                                 cv.notify_all();
+                                aborted = true;
                                 break;
                             }
                         }
 
-                        if stop.load(Ordering::Relaxed) {
+                        let mut q = queue.lock().unwrap();
+                        if aborted || q.stop {
+                            q.active_batches = q.active_batches.saturating_sub(1);
+                            q.stop = true;
                             cv.notify_all();
                             break;
                         }
-                        let mut q = queue.lock().unwrap();
                         q.ready.insert(b, batch_out);
                         cv.notify_all();
                     }
@@ -465,7 +535,7 @@ fn render_frames(
             }
         });
 
-        if cancelled.load(Ordering::Relaxed) {
+        if queue.into_inner().unwrap().cancelled {
             result = Err(Error::Cancelled);
         }
     }
@@ -496,7 +566,7 @@ fn render_frames(
                 let log = err_reader.join().unwrap_or_default();
                 let log = ytp_media::proc::trim_stderr(&log, 600);
                 let _ = std::fs::remove_file(&wav_path);
-                let _ = std::fs::remove_file(&master);
+                let _ = std::fs::remove_file(&target);
                 let _ = std::fs::remove_file(out);
                 return msg(format!("FFmpeg failed: {log}"));
             }
@@ -512,16 +582,19 @@ fn render_frames(
     let _ = std::fs::remove_file(&wav_path);
     match result {
         Ok(()) => {
-            if !master.is_file() {
+            if !target.is_file() {
                 return msg("the encoder produced no video");
             }
-            if preview {
+            if !needs_finish {
+                if !preview {
+                    let _ = say(progress, "encoding", 100, 100);
+                }
                 return Ok(());
             }
-            finish_encode(prep, env, encoder, &master, out, progress)
+            finish_encode(prep, env, encoder, &target, out, progress)
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&master);
+            let _ = std::fs::remove_file(&target);
             let _ = std::fs::remove_file(out);
             Err(e)
         }
@@ -581,12 +654,12 @@ mod tests {
 
     #[test]
     fn fixed_point_brightness_and_flip_draw_correctly() {
-        let takes = vec![Frames {
+        let takes = vec![Arc::new(Frames {
             n: 1,
             w: 2,
             h: 1,
             data: vec![100, 200, 240, 10, 20, 30],
-        }];
+        })];
         let mut canvas = vec![0u8; 2 * 3];
         draw_tile(&mut canvas, 2, (0, 0, 2, 1), &takes, &TileState { take: 0, frame: 0, flip: false, brightness: 1.0 });
         assert_eq!(canvas, vec![100, 200, 240, 10, 20, 30]);
@@ -596,5 +669,94 @@ mod tests {
 
         draw_tile(&mut canvas, 2, (0, 0, 2, 1), &takes, &TileState { take: 0, frame: 0, flip: false, brightness: 1.25 });
         assert_eq!(canvas, vec![125, 250, 255, 12, 25, 37]);
+    }
+
+    fn test_song() -> ytp_music::music::Song {
+        ytp_music::music::Song {
+            title: "t".into(),
+            duration: 1.0,
+            bpm: 120.0,
+            time_signature: (4, 4),
+            key: "C".into(),
+            key_confidence: 1.0,
+            tempo_changes: 0,
+            parts: vec![ytp_music::music::Part {
+                id: "p1".into(),
+                name: "P1".into(),
+                track: 0,
+                channel: 0,
+                program: None,
+                drum_group: None,
+                role: "lead".into(),
+                pan: None,
+                notes: vec![ytp_music::music::Note { start: 0.0, dur: 0.5, pitch: 60, velocity: 100 }],
+            }],
+        }
+    }
+
+    #[test]
+    fn needs_finish_encode_skips_second_pass_for_default_web() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::recommend::AnalysisStore::new(dir.path());
+        let renderer = ytp_media::FfmpegRenderer::new("ffmpeg");
+        let ffmpeg = std::path::PathBuf::from("ffmpeg");
+        let env = Env { ffmpeg: &ffmpeg, renderer: &renderer, samples_dir: dir.path() };
+        let banks = crate::samples::Banks::new();
+        let song = test_song();
+        let opts = crate::settings::Options::from_json(&serde_json::json!({ "synth": true, "chip": "nes" }), 10.0);
+        let req = crate::mix::Request {
+            song: &song,
+            parts: &[],
+            options: opts,
+            default_corpus: "",
+            banks: &banks,
+            env: &env,
+            store: &store,
+            audition: None,
+            audio_only: false,
+            start_seconds: 0.0,
+            only_part: None,
+            out_size: (1280, 720),
+        };
+        let prep = crate::mix::prepare(&req, &|_, _, _| true).unwrap();
+        let default_enc = ytp_encode::Encoder::new("ffmpeg");
+        assert!(!needs_finish_encode(&prep, None, false));
+        assert!(!needs_finish_encode(&prep, Some(&default_enc), false));
+
+        let mut custom_set = ytp_encode::PresetSet::builtin().clone();
+        custom_set
+            .merge_document("[web-default]\nquality = \"crf\"\ncrf = 18\n", "test")
+            .unwrap();
+        let custom_enc = ytp_encode::Encoder::with_presets("ffmpeg", custom_set);
+        assert!(needs_finish_encode(&prep, Some(&custom_enc), false));
+    }
+
+    #[test]
+    fn filter_chain_escapes_font_single_quotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::recommend::AnalysisStore::new(dir.path());
+        let renderer = ytp_media::FfmpegRenderer::new("ffmpeg");
+        let ffmpeg = std::path::PathBuf::from("ffmpeg");
+        let env = Env { ffmpeg: &ffmpeg, renderer: &renderer, samples_dir: dir.path() };
+        let banks = crate::samples::Banks::new();
+        let song = test_song();
+        let opts = crate::settings::Options::from_json(&serde_json::json!({ "synth": true, "labels": true }), 10.0);
+        let req = crate::mix::Request {
+            song: &song,
+            parts: &[],
+            options: opts,
+            default_corpus: "",
+            banks: &banks,
+            env: &env,
+            store: &store,
+            audition: None,
+            audio_only: false,
+            start_seconds: 0.0,
+            only_part: None,
+            out_size: (1280, 720),
+        };
+        let prep = crate::mix::prepare(&req, &|_, _, _| true).unwrap();
+        let chain = filter_chain(&prep, Some("/tmp/user's/font.ttf"));
+        assert!(chain.contains("fontfile='/tmp/user'\\''s/font.ttf'"), "got: {chain}");
     }
 }

@@ -27,10 +27,8 @@
     serializeSongState,
     serverParts,
     soundsVoice,
-    STAGE_TEXT,
     suggest,
     UndoHistory,
-    type ActiveRenderJob,
     type MidiAnalysisExt,
     type Part,
     type RenderHistoryItem,
@@ -52,6 +50,7 @@
   import TrackInspector from '#lib/components/ytpmv/TrackInspector.svelte';
   import SongOptions, { type RenderOptions } from '#lib/components/ytpmv/SongOptions.svelte';
   import VideoPreview from '#lib/components/ytpmv/VideoPreview.svelte';
+  import RenderQueuePanel, { type RenderQueueJob } from '#lib/components/ytpmv/RenderQueuePanel.svelte';
 
   const DEFAULT_O: RenderOptions = {
     len: '0',
@@ -117,18 +116,16 @@
   let popoverPartId = $state<string | null>(null);
   let popoverAnchor = $state<HTMLElement | null>(null);
 
-  // Rendering & history state
-  let rendering = $state(false);
-  let renderStatus = $state('');
-  let renderError = $state(false);
-  let reconnectAvailable = $state(false);
-  let jobId = $state<string | null>(null);
-  let job = $state<JobRecord | null>(null);
-  let exporting = $state(false);
-  let activeRenderMeta = $state<ActiveRenderJob | null>(loadActiveRender());
-  let renderHistory = $state<RenderHistoryItem[]>(loadRenderHistory());
-  let lastResult = $state<RenderHistoryItem | null>(null);
-  let videoMissingMsg = $state('');
+  // Render queue state
+  const QUEUE_KEY = 'ytpmv-render-queue';
+  const MAX_QUEUE_ITEMS = 40;
+  let queueJobs = $state<RenderQueueJob[]>([]);
+  let queuingRender = $state(false);
+  let queueError = $state('');
+  let expandedJobId = $state<string | null>(null);
+  let highlightedJobId = $state<string | null>(null);
+  let exportJobId = $state<string | null>(null);
+  const checkedUnknownJobIds = new Set<string>();
 
   // Song options
   let chip = $state('');
@@ -150,7 +147,6 @@
 
   // Timers & request tokens
   let ctl: AbortController | null = null;
-  let pollTimer: ReturnType<typeof setInterval> | undefined;
   const typingTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const sampleSeq = new Map<string, number>();
 
@@ -171,7 +167,6 @@
   const part = $derived(song?.parts.find((p) => p.id === selected));
   const popoverPart = $derived(song?.parts.find((p) => p.id === popoverPartId));
   const soloCount = $derived(song ? song.parts.filter((p) => p.solo).length : 0);
-  const report = $derived(job?.kind === 'ytpmv' ? (job.report as unknown as YtpmvReport | undefined) : undefined);
 
   function renderOptions(): Record<string, unknown> {
     const len = Number(o.len);
@@ -248,30 +243,12 @@
     }
   }
 
-  const currentSignature = $derived.by(() => {
-    if (!song) return '';
-    return arrangementSignature(
-      { ...renderOptions(), midiId: song.midiId },
-      serverParts(song, { chip, synth: o.synth, defaultVoice: $selectedVoice, applySolo: false })
-    );
-  });
-
   const currentPlaySig = $derived.by(() => {
     if (!song) return '';
     return arrangementSignature(
       { ...renderOptions(), midiId: song.midiId },
       serverParts(song, { chip, synth: o.synth, defaultVoice: $selectedVoice, applySolo: true })
     );
-  });
-
-  const resultState = $derived.by(() => {
-    if (!lastResult) return { text: '', stale: false };
-    const sameSong = Boolean(song && lastResult.meta.midiId === song.midiId);
-    const stale = !sameSong || lastResult.meta.signature !== currentSignature;
-    const text = stale
-      ? `Saved render: ${lastResult.meta.title} — ${sameSong ? 'settings have changed since this render' : 'from another song'}`
-      : `Saved render matches this arrangement: ${lastResult.meta.title}`;
-    return { text, stale };
   });
 
   const fail = (e: unknown) => {
@@ -437,17 +414,6 @@
       rangeStart = 0;
       status = '';
       statusError = false;
-      videoMissingMsg = '';
-
-      const existingRender = renderHistory.find((item) => item.meta.midiId === next.midiId) ?? null;
-      lastResult = existingRender;
-      if (!rendering && existingRender) {
-        job = null;
-        jobId = existingRender.jobId;
-      } else if (!rendering) {
-        job = null;
-        jobId = null;
-      }
       view = 'editor';
 
       const initSnap = JSON.stringify(serializeSongState(next, $selectedVoice, currentSavedOptions()));
@@ -1120,191 +1086,361 @@
     recordChange(`${id}:${f}`, true);
   }
 
-  // ── Rendering & reconnect ──────────────────────────────────────────────────
+  // ── Render queue ───────────────────────────────────────────────────────────
 
-  const terminal = (s: JobState) => s === 'done' || s === 'failed' || s === 'cancelled';
+  const isActiveState = (s: JobState) => s === 'queued' || s === 'running';
 
-  const progress = $derived.by<number | null>(() => {
-    if (!rendering) return null;
-    const ev = jobId ? $jobEvents[jobId] : undefined;
-    return ev ? ev.progress : -1;
-  });
+  function buildSummary(j: JobRecord): string {
+    const rep = j.kind === 'ytpmv' ? (j.report as unknown as YtpmvReport | undefined) : undefined;
+    const bits: string[] = [];
+    if (rep) bits.push(`${rep.duration.toFixed(1)} s`, `${rep.size[0]}×${rep.size[1]}`);
+    if (j.size_bytes !== undefined) bits.push(`${(j.size_bytes / 1048576).toFixed(1)} MB`);
+    return bits.join(' · ');
+  }
 
-  async function refresh(id: string) {
-    try {
-      const j = await api.jobs.get(id);
-      if (id !== jobId) return;
-      job = j;
-      reconnectAvailable = false;
-      if (!terminal(j.state)) {
-        if (j.message) renderStatus = j.message;
-        return;
-      }
-      rendering = false;
-      clearInterval(pollTimer);
-      const finishedMeta = activeRenderMeta;
-      activeRenderMeta = null;
-      saveActiveRender(null);
+  function compactJobForStorage(j: RenderQueueJob): RenderQueueJob {
+    const { timeline: _tl, options, ...rest } = j;
+    const safeOptions: Record<string, unknown> = {};
+    if (options && typeof options.midi_id === 'string') safeOptions.midi_id = options.midi_id;
+    if (options && options.options && typeof options.options === 'object') safeOptions.options = options.options;
+    return { ...rest, options: safeOptions };
+  }
 
-      renderError = j.state === 'failed';
-      renderStatus = j.state === 'failed' ? (j.error ?? 'failed') : j.state === 'cancelled' ? 'cancelled' : 'done';
+  function persistQueue(list: RenderQueueJob[]): void {
+    const trimmed = list.slice(0, MAX_QUEUE_ITEMS);
+    storage.set(QUEUE_KEY, trimmed.map(compactJobForStorage));
 
-      if (j.state === 'done' && j.result_url) {
-        // Store into local recent renders list (max 5)
+    const historyItems: RenderHistoryItem[] = trimmed
+      .filter((j) => j.state === 'done' && !j.missing && j.midiId)
+      .slice(0, 5)
+      .map((j) => {
         const rep = j.kind === 'ytpmv' ? (j.report as unknown as YtpmvReport | undefined) : undefined;
-        const bits: string[] = [];
-        if (rep) bits.push(`${rep.duration.toFixed(1)} s`, `${rep.size[0]}×${rep.size[1]}`);
-        if (j.size_bytes !== undefined) bits.push(`${(j.size_bytes / 1048576).toFixed(1)} MB`);
-        const item: RenderHistoryItem = {
+        return {
           jobId: j.id,
           resultUrl: j.result_url ?? api.jobs.resultUrl(j.id),
           meta: {
-            midiId: finishedMeta?.midiId ?? song?.midiId ?? '',
-            title: finishedMeta?.title ?? song?.title ?? 'ytpmv',
-            signature: finishedMeta?.signature ?? currentSignature,
-            at: Date.now(),
-            summary: bits.join(' · '),
-            options: finishedMeta?.options ?? renderOptions(),
+            midiId: j.midiId ?? '',
+            title: j.title || j.text || 'ytpmv',
+            signature: j.signature ?? '',
+            at: Date.parse(j.finished_at || j.created_at) || Date.now(),
+            summary: j.summary || buildSummary(j),
+            options: (j.options?.options as Record<string, unknown> | undefined) ?? {},
             warnings: j.warnings ?? [],
             problems: rep?.problems ?? [],
             report: rep
           }
         };
-        renderHistory = [item, ...renderHistory.filter((x) => x.resultUrl !== item.resultUrl)].slice(0, 5);
-        saveRenderHistory(renderHistory);
-        lastResult = item;
-        videoMissingMsg = '';
-        if (mode === 'advanced') tab = 'video';
+      });
+    saveRenderHistory(historyItems);
+
+    const active = trimmed.find((j) => isActiveState(j.state));
+    if (active) {
+      saveActiveRender({
+        jobId: active.id,
+        midiId: active.midiId ?? '',
+        title: active.title || active.text || 'ytpmv',
+        signature: active.signature ?? '',
+        at: Date.parse(active.created_at) || Date.now(),
+        options: (active.options?.options as Record<string, unknown> | undefined) ?? {}
+      });
+    } else {
+      saveActiveRender(null);
+    }
+  }
+
+  function loadInitialQueue(): RenderQueueJob[] {
+    const saved = storage.get<unknown>(QUEUE_KEY, []);
+    const map = new Map<string, RenderQueueJob>();
+    if (Array.isArray(saved)) {
+      for (const raw of saved) {
+        const j = raw as Partial<RenderQueueJob> | null;
+        if (!j || typeof j.id !== 'string' || typeof j.state !== 'string') continue;
+        map.set(j.id, {
+          owner: 0,
+          owner_name: '',
+          progress: 0,
+          created_at: new Date().toISOString(),
+          text: j.title ?? j.id,
+          voice: '',
+          captions: false,
+          options: {},
+          warnings: [],
+          ...j,
+          kind: j.kind ?? 'ytpmv'
+        } as RenderQueueJob);
+      }
+    }
+
+    const pending = loadActiveRender();
+    if (pending && !map.has(pending.jobId)) {
+      map.set(pending.jobId, {
+        id: pending.jobId,
+        owner: 0,
+        owner_name: '',
+        kind: 'ytpmv',
+        state: 'queued',
+        progress: 0,
+        message: 'reconnecting…',
+        created_at: new Date(pending.at || Date.now()).toISOString(),
+        text: pending.title,
+        title: pending.title,
+        voice: '',
+        captions: false,
+        options: { midi_id: pending.midiId, options: pending.options },
+        warnings: [],
+        midiId: pending.midiId,
+        signature: pending.signature
+      });
+    }
+
+    for (const h of loadRenderHistory()) {
+      if (map.has(h.jobId)) continue;
+      map.set(h.jobId, {
+        id: h.jobId,
+        owner: 0,
+        owner_name: '',
+        kind: 'ytpmv',
+        state: 'done',
+        progress: 1,
+        created_at: new Date(h.meta.at || Date.now()).toISOString(),
+        finished_at: new Date(h.meta.at || Date.now()).toISOString(),
+        text: h.meta.title,
+        title: h.meta.title,
+        voice: '',
+        captions: false,
+        options: { midi_id: h.meta.midiId, options: h.meta.options },
+        report: h.meta.report as unknown as JobRecord['report'],
+        warnings: h.meta.warnings ?? [],
+        result_url: h.resultUrl,
+        midiId: h.meta.midiId,
+        signature: h.meta.signature,
+        summary: h.meta.summary
+      });
+    }
+
+    return [...map.values()];
+  }
+
+  function upsertQueueJob(next: RenderQueueJob): void {
+    const idx = queueJobs.findIndex((x) => x.id === next.id);
+    if (idx >= 0) {
+      const prev = queueJobs[idx];
+      const merged: RenderQueueJob = {
+        ...prev,
+        ...next,
+        title: next.title || prev.title || next.text,
+        midiId: next.midiId || prev.midiId,
+        signature: next.signature || prev.signature,
+        summary: next.summary || prev.summary
+      };
+      queueJobs = queueJobs.map((x, i) => (i === idx ? merged : x));
+    } else {
+      queueJobs = [next, ...queueJobs].slice(0, MAX_QUEUE_ITEMS);
+    }
+    persistQueue(queueJobs);
+  }
+
+  function removeQueueJob(id: string): void {
+    queueJobs = queueJobs.filter((x) => x.id !== id);
+    if (expandedJobId === id) expandedJobId = null;
+    if (highlightedJobId === id) highlightedJobId = null;
+    persistQueue(queueJobs);
+  }
+
+  async function refreshJob(id: string): Promise<void> {
+    const prev = queueJobs.find((x) => x.id === id);
+    const prevState = prev?.state;
+    try {
+      const j = await api.jobs.get(id);
+      if (j.kind && j.kind !== 'ytpmv') {
+        if (prev) removeQueueJob(id);
+        return;
+      }
+      const midiFromOpts = typeof j.options?.midi_id === 'string' ? j.options.midi_id : undefined;
+      const merged: RenderQueueJob = {
+        ...prev,
+        ...j,
+        title: j.text || prev?.title,
+        midiId: prev?.midiId || midiFromOpts,
+        summary: buildSummary(j) || prev?.summary,
+        missing: false
+      };
+      upsertQueueJob(merged);
+
+      if (prevState && isActiveState(prevState) && merged.state === 'done') {
+        highlightedJobId = merged.id;
+        expandedJobId = merged.id;
       }
     } catch (e) {
-      if (id !== jobId) return;
+      if (!prev) return;
       if (e instanceof ApiError && e.status === 404) {
-        rendering = false;
-        reconnectAvailable = false;
-        clearInterval(pollTimer);
-        activeRenderMeta = null;
-        saveActiveRender(null);
-        renderError = true;
-        renderStatus = 'The server no longer remembers this render. Its last saved export is kept below.';
-      } else if (e instanceof ApiError && [401, 403].includes(e.status)) {
-        rendering = false;
-        clearInterval(pollTimer);
-        renderError = true;
-        renderStatus = errorText(e);
-      } else {
-        reconnectAvailable = true;
-        renderError = true;
-        renderStatus = 'Connection interrupted — render may still be running. Click Reconnect to check.';
+        if (isActiveState(prev.state)) {
+          upsertQueueJob({
+            ...prev,
+            state: 'failed',
+            error: 'Server no longer remembers this render.'
+          });
+        } else if (prev.state === 'done') {
+          upsertQueueJob({ ...prev, missing: true });
+        }
       }
     }
   }
 
+  async function refreshAllJobs(): Promise<void> {
+    const ids = queueJobs.map((j) => j.id);
+    await Promise.allSettled(ids.map((id) => refreshJob(id)));
+  }
+
+  async function refreshActiveJobs(): Promise<void> {
+    const activeIds = queueJobs.filter((j) => isActiveState(j.state)).map((j) => j.id);
+    if (!activeIds.length) return;
+    await Promise.allSettled(activeIds.map((id) => refreshJob(id)));
+  }
+
+  const hasActiveJobs = $derived(queueJobs.some((j) => isActiveState(j.state)));
+
   $effect(() => {
-    const id = jobId;
-    const ev = id ? $jobEvents[id] : undefined;
-    if (!id || !ev) return;
-    if (!terminal(ev.state)) renderStatus = ev.message ?? ev.state;
-    else if (untrack(() => job?.state) !== ev.state) void refresh(id);
+    if (!hasActiveJobs) return;
+    const timer = setInterval(() => void refreshActiveJobs(), 1500);
+    return () => clearInterval(timer);
   });
 
-  let openingStudio = $state(false);
-  async function openInStudio() {
-    const activeJobId = job?.id ?? lastResult?.jobId;
-    if (!activeJobId) return;
-    openingStudio = true;
+  $effect(() => {
+    const events = $jobEvents;
+    untrack(() => {
+      for (const ev of Object.values(events)) {
+        const existing = queueJobs.find((j) => j.id === ev.id);
+        if (existing) {
+          if (!isActiveState(existing.state) && isActiveState(ev.state)) continue;
+          if (!isActiveState(ev.state) && isActiveState(existing.state)) {
+            void refreshJob(ev.id);
+            continue;
+          }
+          if (existing.state !== ev.state || existing.progress !== ev.progress || existing.message !== ev.message) {
+            upsertQueueJob({
+              ...existing,
+              state: ev.state,
+              progress: ev.progress,
+              message: ev.message ?? existing.message
+            });
+          }
+        } else if (!checkedUnknownJobIds.has(ev.id)) {
+          checkedUnknownJobIds.add(ev.id);
+          void api.jobs
+            .get(ev.id)
+            .then((j) => {
+              if (j.kind !== 'ytpmv') return;
+              subscribeTopic(`job:${j.id}`);
+              const midiFromOpts = typeof j.options?.midi_id === 'string' ? j.options.midi_id : undefined;
+              upsertQueueJob({
+                ...j,
+                title: j.text,
+                midiId: midiFromOpts,
+                summary: buildSummary(j)
+              });
+            })
+            .catch(() => {
+              /* ignore unreachable/forbidden job */
+            });
+        }
+      }
+    });
+  });
+
+  async function openInStudio(targetJob: RenderQueueJob) {
     try {
+      let fullJob: JobRecord = targetJob;
+      if (!targetJob.options?.parts) {
+        try {
+          fullJob = await api.jobs.get(targetJob.id);
+        } catch {
+          /* fall back to stored/current parts */
+        }
+      }
       const r = await api.ytpmv.plan({
-        midi_id: job?.options?.midi_id ?? lastResult?.meta.midiId ?? song?.midiId,
-        parts: job?.options?.parts ?? (song ? serverParts(song, { chip, synth: o.synth, defaultVoice: $selectedVoice, applySolo: false }) : []),
-        options: job?.options?.options ?? lastResult?.meta.options ?? renderOptions(),
-        voice: job?.voice || $selectedVoice || undefined,
-        name: song?.title || lastResult?.meta.title || undefined,
+        midi_id: fullJob.options?.midi_id ?? targetJob.midiId ?? song?.midiId,
+        parts:
+          fullJob.options?.parts ??
+          (song ? serverParts(song, { chip, synth: o.synth, defaultVoice: $selectedVoice, applySolo: false }) : []),
+        options: fullJob.options?.options ?? renderOptions(),
+        voice: fullJob.voice || $selectedVoice || undefined,
+        name: targetJob.title || fullJob.text || song?.title || undefined,
         save: true
       });
       await goto(`/?project=${r.id}`);
     } catch (e) {
-      renderError = true;
-      renderStatus = errorText(e);
-    } finally {
-      openingStudio = false;
+      queueError = errorText(e);
     }
   }
 
   async function render() {
-    if (!song || busyParts.size > 0) return;
-    stop();
-    rendering = true;
-    renderError = false;
-    reconnectAvailable = false;
-    renderStatus = 'asking the server…';
-    job = null;
-    jobId = null;
-    exporting = false;
-    clearInterval(pollTimer);
+    if (!song || busyParts.size > 0 || queuingRender) return;
+    queuingRender = true;
+    queueError = '';
+    const s = song;
     const opts = renderOptions();
-    const partsPayload = serverParts(song, { chip, synth: o.synth, defaultVoice: $selectedVoice, applySolo: false });
-    const sig = arrangementSignature({ ...opts, midiId: song.midiId }, partsPayload);
+    const partsPayload = serverParts(s, { chip, synth: o.synth, defaultVoice: $selectedVoice, applySolo: false });
+    const sig = arrangementSignature({ ...opts, midiId: s.midiId }, partsPayload);
+    const voice = o.synth ? undefined : $selectedVoice || undefined;
     try {
       const r = await api.ytpmv.render({
-        midi_id: song.midiId,
+        midi_id: s.midiId,
         parts: partsPayload,
         options: opts,
-        voice: o.synth ? undefined : $selectedVoice || undefined
+        voice
       });
-      jobId = r.job_id;
-      activeRenderMeta = {
-        jobId: r.job_id,
-        midiId: song.midiId,
-        title: song.title || 'untitled',
-        signature: sig,
-        at: Date.now(),
-        options: opts
+      const nowIso = new Date().toISOString();
+      const newJob: RenderQueueJob = {
+        id: r.job_id,
+        owner: 0,
+        owner_name: '',
+        kind: 'ytpmv',
+        state: 'queued',
+        progress: 0,
+        message: 'queued',
+        created_at: nowIso,
+        text: s.title || 'untitled',
+        title: s.title || 'untitled',
+        voice: voice ?? '',
+        captions: false,
+        options: { midi_id: s.midiId, options: opts },
+        warnings: [],
+        midiId: s.midiId,
+        signature: sig
       };
-      saveActiveRender(activeRenderMeta);
+      upsertQueueJob(newJob);
+      highlightedJobId = r.job_id;
       subscribeTopic(`job:${r.job_id}`);
-      renderStatus = 'queued';
-      const id = r.job_id;
-      pollTimer = setInterval(() => void refresh(id), 2500);
-      void refresh(id);
+      void refreshJob(r.job_id);
     } catch (e) {
-      rendering = false;
-      renderStatus = errorText(e);
-      renderError = true;
+      queueError = errorText(e);
+    } finally {
+      queuingRender = false;
     }
   }
 
-  async function cancel() {
-    const id = jobId;
-    if (!id) return;
-    renderStatus = 'cancelling…';
+  async function cancelJob(id: string) {
+    queueError = '';
+    try {
+      await api.jobs.cancel(id);
+      void refreshJob(id);
+    } catch (e) {
+      queueError = errorText(e);
+    }
+  }
+
+  async function deleteJob(id: string) {
+    queueError = '';
     try {
       await api.jobs.cancel(id);
     } catch (e) {
-      renderError = true;
-      renderStatus = errorText(e);
-      reconnectAvailable = true;
-      return;
+      if (!(e instanceof ApiError && e.status === 404)) {
+        queueError = errorText(e);
+        return;
+      }
     }
-    void refresh(id);
-  }
-
-  function reconnectRender() {
-    if (!jobId) return;
-    reconnectAvailable = false;
-    renderError = false;
-    renderStatus = `Reconnecting to ${activeRenderMeta?.title ?? 'render'}…`;
-    subscribeTopic(`job:${jobId}`);
-    clearInterval(pollTimer);
-    const id = jobId;
-    pollTimer = setInterval(() => void refresh(id), 2500);
-    void refresh(id);
-  }
-
-  function selectHistoryItem(item: RenderHistoryItem) {
-    lastResult = item;
-    videoMissingMsg = '';
-    jobId = item.jobId;
-    job = null;
+    removeQueueJob(id);
   }
 
   const tabs = [
@@ -1313,38 +1449,18 @@
     { id: 'video', label: 'Video preview' }
   ] as const;
 
-  const shownVideoUrl = $derived(
-    job && job.state === 'done' && job.result_url ? job.result_url : lastResult?.resultUrl ?? ''
-  );
-  const shownVideoJobId = $derived(
-    job && job.state === 'done' && job.result_url ? job.id : lastResult?.jobId ?? null
-  );
-  const shownSummary = $derived.by(() => {
-    if (job && job.state === 'done') {
-      const bits: string[] = [];
-      if (report) bits.push(`${report.duration.toFixed(1)} s`, `${report.size[0]}×${report.size[1]}`);
-      if (job.size_bytes !== undefined) bits.push(`${(job.size_bytes / 1048576).toFixed(1)} MB`);
-      return bits.join(' · ');
-    }
-    return lastResult?.meta.summary ?? '';
-  });
-  const shownProblems = $derived(report?.problems ?? lastResult?.meta.problems ?? []);
-  const shownWarnings = $derived(job?.warnings ?? lastResult?.meta.warnings ?? []);
-
   onMount(async () => {
     volume = player.getVolume();
     muted = player.isMuted();
     void loadLibrary();
-    const pendingRender = loadActiveRender();
-    if (pendingRender) {
-      activeRenderMeta = pendingRender;
-      jobId = pendingRender.jobId;
-      rendering = true;
-      renderStatus = `Reconnecting to ${pendingRender.title}…`;
-      subscribeTopic(`job:${pendingRender.jobId}`);
-      pollTimer = setInterval(() => void refresh(pendingRender.jobId), 2500);
-      void refresh(pendingRender.jobId);
+
+    subscribeTopic('jobs');
+    queueJobs = loadInitialQueue();
+    for (const qj of queueJobs) {
+      if (isActiveState(qj.state)) subscribeTopic(`job:${qj.id}`);
     }
+    if (queueJobs.length) void refreshAllJobs();
+
     await loadCorpora();
     const lastId = loadLastMidi();
     if (lastId && !song && !opening) {
@@ -1354,7 +1470,6 @@
 
   onDestroy(() => {
     player.stop();
-    clearInterval(pollTimer);
     for (const t of typingTimers.values()) clearTimeout(t);
     typingTimers.clear();
   });
@@ -1384,6 +1499,8 @@
     </div>
   </div>
 
+  <div class="ytpmv-layout">
+    <div class="ytpmv-main">
   {#if view === 'library'}
     <section class="view">
       <MidiImport status={uploadStatus} statusError={uploadError} busy={uploading} {onfile} />
@@ -1400,7 +1517,7 @@
     </section>
   {:else if song}
     <section class="view">
-      <SongBar {song} canRender={$can('export.render')} rendering={rendering || busyParts.size > 0} onimport={() => (view = 'library')} onrender={render} />
+      <SongBar {song} canRender={$can('export.render')} rendering={queuingRender || busyParts.size > 0} onimport={() => (view = 'library')} onrender={render} />
       <SoundDefaults
         bind:voice={$selectedVoice}
         bind:chip
@@ -1607,74 +1724,6 @@
         {/if}
       </div>
 
-      {#if rendering || renderStatus || reconnectAvailable}
-        <div class="card render">
-          <div class="line">
-            <span class:err={renderError} role="status">{renderStatus}</span>
-            {#if reconnectAvailable && jobId}
-              <button type="button" onclick={reconnectRender}>Reconnect</button>
-            {/if}
-            {#if rendering && jobId}<button type="button" onclick={cancel}>Cancel</button>{/if}
-          </div>
-          {#if progress !== null}
-            <div class="track"><div class="bar" class:indeterminate={progress < 0} style:width={progress >= 0 ? `${Math.round(progress * 100)}%` : undefined}></div></div>
-          {/if}
-        </div>
-      {/if}
-
-      {#if resultState.text || shownVideoUrl || renderHistory.length}
-        <div class="card result">
-          {#if resultState.text}
-            <div id="result-state" class="result-state" class:stale={resultState.stale} role="status">
-              {videoMissingMsg || resultState.text}
-            </div>
-          {/if}
-          {#if shownVideoUrl}
-            {#key shownVideoUrl}
-              <video
-                src={shownVideoUrl}
-                controls
-                playsinline
-                preload="metadata"
-                onerror={() => {
-                  videoMissingMsg = 'This saved video is no longer available on the server. Render it again to create a new export.';
-                }}
-              ><track kind="captions" /></video>
-              <div class="line">
-                <span>{shownSummary}</span>
-                {#if shownVideoJobId}
-                  <button type="button" class="btn" title="Re-encode this video with another preset" onclick={() => { jobId = shownVideoJobId; exporting = true; }}>⇥ export…</button>
-                {/if}
-                <a class="btn" href={shownVideoUrl} download="{song.title || 'ytpmv'}.mp4">download</a>
-                {#if $can('studio.use') && $can('project.write')}
-                  <button type="button" class="btn" disabled={openingStudio} onclick={openInStudio}>{openingStudio ? 'Opening…' : 'Open in Studio'}</button>
-                {/if}
-              </div>
-              {#each shownProblems as p, i (i)}<p class="warn">{p}</p>{/each}
-              {#each shownWarnings as w, i (i)}<p class="warn">{w}</p>{/each}
-            {/key}
-          {/if}
-          {#if renderHistory.length}
-            <details id="recent-renders" class="recent-renders">
-              <summary>recent renders on this device ({renderHistory.length})</summary>
-              <div class="render-history">
-                {#each renderHistory as item (item.resultUrl)}
-                  <button
-                    type="button"
-                    class:on={lastResult?.resultUrl === item.resultUrl}
-                    onclick={() => selectHistoryItem(item)}
-                  >{item.meta.title} · {new Date(item.meta.at).toLocaleString()}</button>
-                {/each}
-              </div>
-            </details>
-          {/if}
-        </div>
-      {/if}
-
-      {#if exporting && jobId}
-        <ExportDialog job_id={jobId} onclose={() => (exporting = false)} />
-      {/if}
-
       <InstrumentPopover
         open={Boolean(popoverPartId && popoverPart)}
         {song}
@@ -1696,10 +1745,48 @@
       />
     </section>
   {/if}
+    </div>
+
+    <div class="ytpmv-queue-col">
+      {#if queueError}
+        <div class="queue-err" role="alert">
+          <span>{queueError}</span>
+          <button type="button" onclick={() => (queueError = '')} aria-label="Dismiss error">×</button>
+        </div>
+      {/if}
+      <RenderQueuePanel
+        jobs={queueJobs}
+        bind:expandedJobId
+        {highlightedJobId}
+        currentMidiId={song?.midiId ?? null}
+        canRender={$can('export.render') && Boolean(song)}
+        rendering={queuingRender || busyParts.size > 0}
+        onrender={render}
+        oncancel={(id) => void cancelJob(id)}
+        onrefresh={() => void refreshAllJobs()}
+        ondelete={(id) => void deleteJob(id)}
+        onexport={(id) => (exportJobId = id)}
+        onstudio={$can('studio.use') && $can('project.write') ? (j) => void openInStudio(j) : undefined}
+      />
+    </div>
+  </div>
+
+  {#if exportJobId}
+    <ExportDialog job_id={exportJobId} onclose={() => (exportJobId = null)} />
+  {/if}
 </div>
 
 <style>
-  .ytpmv { width: min(1440px, 100% - 2rem); margin: 0 auto 3rem; }
+  .ytpmv { width: min(1560px, 100% - 2rem); margin: 0 auto 3rem; }
+  .ytpmv-layout { display: grid; grid-template-columns: minmax(0, 1fr) 350px; gap: 1rem; align-items: start; }
+  .ytpmv-main { min-width: 0; }
+  .ytpmv-queue-col { position: sticky; top: 1rem; margin-top: 1.25rem; display: flex; flex-direction: column; gap: .5rem; }
+  .queue-err {
+    display: flex; align-items: center; justify-content: space-between; gap: .5rem;
+    padding: .45rem .65rem; border-radius: 6px; font-size: .72rem;
+    background: #241212; border: 1px solid #5a1f1f; color: var(--red);
+  }
+  .queue-err button { min-height: 22px; padding: .05rem .35rem; font-size: .72rem; background: transparent; border: 0; color: var(--red); }
   .project-tabs { display: flex; gap: 1rem; margin: 1rem 0 0; padding: 0 1rem; border-bottom: 1px solid var(--line); align-items: center; }
   .project-tabs > button {
     padding: .7rem .2rem; border: 0; border-radius: 0; background: transparent; color: var(--muted); font-size: .82rem;
@@ -1728,21 +1815,10 @@
   .editor-tabs button[aria-selected='true'] { color: var(--text); box-shadow: inset 0 -2px var(--yellow); }
   .dock { min-height: 230px; }
   .footer { display: flex; padding: .55rem 1rem; border-top: 1px solid var(--line); font-size: .65rem; color: var(--muted); }
-  .render, .result { border-radius: 0; margin: 0; padding: .8rem 1rem; background: var(--surface); }
-  .line { display: flex; align-items: center; gap: .8rem; font-size: .76rem; color: var(--muted); flex-wrap: wrap; }
-  .line span { flex: 1; }
-  .track { height: 3px; background: var(--line); border-radius: 999px; overflow: hidden; margin-top: .6rem; }
-  .bar { height: 100%; width: 0; background: var(--yellow); transition: width .35s var(--ease); }
-  .bar.indeterminate { width: 30%; }
-  .result-state { font-size: .75rem; color: var(--muted); margin-bottom: .55rem; }
-  .result-state.stale { color: var(--amber); }
-  .result video { width: 100%; max-height: 70vh; background: #000; margin-bottom: .6rem; aspect-ratio: 16 / 9; object-fit: contain; }
-  .warn { margin: .3rem 0 0; font-size: .72rem; color: var(--amber); }
-  .recent-renders { margin-top: .75rem; padding-top: .55rem; border-top: 1px solid var(--line); font-size: .74rem; color: var(--muted); }
-  .recent-renders summary { cursor: pointer; }
-  .render-history { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .45rem; }
-  .render-history button { font-size: .72rem; white-space: normal; }
-  .render-history button.on { border-color: var(--yellow); color: var(--yellow); }
+  @media (max-width: 1160px) {
+    .ytpmv-layout { grid-template-columns: minmax(0, 1fr); }
+    .ytpmv-queue-col { position: static; margin-top: 1rem; }
+  }
   @media (max-width: 650px) {
     .ytpmv { width: 100%; }
     .dock { min-height: 0; }

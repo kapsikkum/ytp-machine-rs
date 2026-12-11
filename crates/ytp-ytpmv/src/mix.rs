@@ -395,7 +395,19 @@ pub fn prepare(req: &Request, progress: Progress) -> Result<Prepared> {
         canvas = (cw, ch);
         let out_cells = grid_cells(ids.len(), out_w, out_h, &opts.layout, opts.center_tiles);
         for (id, (x, y, w, h)) in ids.into_iter().zip(out_cells) {
-            let cell = (x * cw / out_w, y * ch / out_h, (x + w) * cw / out_w - x * cw / out_w, (y + h) * ch / out_h - y * ch / out_h);
+            let cx = (x * cw / out_w).min(cw.saturating_sub(2));
+            let cy = (y * ch / out_h).min(ch.saturating_sub(2));
+            let tw = ((x + w) * cw / out_w)
+                .saturating_sub(x * cw / out_w)
+                .max(2)
+                .min(cw.saturating_sub(cx))
+                .max(1.min(cw));
+            let th = ((y + h) * ch / out_h)
+                .saturating_sub(y * ch / out_h)
+                .max(2)
+                .min(ch.saturating_sub(cy))
+                .max(1.min(ch));
+            let cell = (cx, cy, tw, th);
             tiles.push(Tile { id, cell, out_cell: (x, y, w, h) });
         }
     }
@@ -642,11 +654,13 @@ fn play(
             y = chip_notes.apply(&y, &s.tone, &p);
         }
         let cut = c.cuts.and_then(|m| m.get(&(part.id.clone(), n.start.to_bits(), n.pitch)));
+        let mut actual_dur = dur;
         if let Some(cut) = cut {
             let keep = ((cut - t0) * sr).round_ties_even() as i64;
             if keep <= 0 {
                 continue; // never got a channel
             }
+            actual_dur = (cut - t0).min(dur);
             y.truncate(keep as usize);
             let fade = y.len().min((0.004 * sr) as usize);
             if fade > 0 {
@@ -697,7 +711,7 @@ fn play(
             }
         }
         if last_start != Some(n.start) {
-            hits.push(Hit { start: t0, dur, warp, flip: c.flip && hits.len() % 2 == 1, take: pick });
+            hits.push(Hit { start: t0, dur: actual_dur, warp, flip: c.flip && hits.len() % 2 == 1, take: pick });
             last_start = Some(n.start);
         }
     }
@@ -787,10 +801,12 @@ fn plan_notes(part: &Part, s: &PartSettings, takes: &[Arc<Sample>], c: &PlayCtx)
             }
             rng.uniform(-1.2, 1.2);
         }
+        let mut actual_dur = dur;
         if let Some(cut) = c.cuts.and_then(|m| m.get(&(part.id.clone(), n.start.to_bits(), n.pitch))) {
             if ((cut - t0) * sr).round_ties_even() as i64 <= 0 {
                 continue;
             }
+            actual_dur = (cut - t0).min(dur);
         }
         let new_hit = last_start != Some(n.start);
         if new_hit {
@@ -798,7 +814,7 @@ fn plan_notes(part: &Part, s: &PartSettings, takes: &[Arc<Sample>], c: &PlayCtx)
         }
         out.push(PlannedNote {
             start: t0,
-            dur,
+            dur: actual_dur,
             midi: n.pitch as i32 + shift,
             raw_pitch: n.pitch,
             velocity: n.velocity,
@@ -1135,4 +1151,69 @@ pub fn render_summary(prep: &Prepared, mixed: &Mixed) -> Value {
         "parts": parts_report(prep, mixed),
         "problems": prep.problems,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accurate_cut_truncates_hit_and_planned_dur() {
+        let part = Part {
+            id: "lead".into(),
+            name: "Lead".into(),
+            track: 0,
+            channel: 0,
+            program: None,
+            drum_group: None,
+            role: "lead".into(),
+            pan: None,
+            notes: vec![Note { start: 0.0, dur: 1.0, pitch: 60, velocity: 100 }],
+        };
+        let mut s = default_settings_for(&part, &Rec::empty(&part), "");
+        s.text = Some("ah".into());
+        s.tone = "nes_pulse1".into();
+        let mut cuts = HashMap::new();
+        cuts.insert(("lead".into(), 0.0f64.to_bits(), 60), 0.25);
+        let ctx = PlayCtx {
+            n: SR as usize * 2,
+            t_from: 0.0,
+            t_end: 2.0,
+            speed: 1.0,
+            g_transpose: 0,
+            flip: false,
+            jitter: false,
+            vary: "cycle",
+            cuts: Some(&cuts),
+        };
+        let hits = play(&part, &s, &[], None, &ctx, &|| true).unwrap();
+        let planned = plan_notes(&part, &s, &[], &ctx);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(planned.len(), 1);
+        assert!((hits[0].dur - 0.25).abs() < 1e-12);
+        assert!((planned[0].dur - 0.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tiny_canvas_clamps_tile_cells_without_zero_dimensions() {
+        let (cw, ch) = (160usize, 144usize);
+        let (out_w, out_h) = (1920usize, 1080usize);
+        let out_cells = grid_cells(120, out_w, out_h, "strips", false);
+        for (x, y, w, h) in out_cells {
+            let cx = (x * cw / out_w).min(cw.saturating_sub(2));
+            let cy = (y * ch / out_h).min(ch.saturating_sub(2));
+            let tw = ((x + w) * cw / out_w)
+                .saturating_sub(x * cw / out_w)
+                .max(2)
+                .min(cw.saturating_sub(cx))
+                .max(1.min(cw));
+            let th = ((y + h) * ch / out_h)
+                .saturating_sub(y * ch / out_h)
+                .max(2)
+                .min(ch.saturating_sub(cy))
+                .max(1.min(ch));
+            assert!(tw >= 2 && th >= 2);
+            assert!(cx + tw <= cw && cy + th <= ch);
+        }
+    }
 }

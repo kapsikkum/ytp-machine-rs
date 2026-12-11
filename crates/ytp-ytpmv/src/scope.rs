@@ -104,6 +104,9 @@ pub fn traces(y: &[f32], n_frames: usize, spf: usize, width: usize, hz: Option<f
 /// One tile, `h` rows by `w` columns of RGB: the trace, its glow, and the axis
 /// it sits on. `trace` is one frame of [`traces`] (`width * 2` values).
 pub fn draw(trace: &[f32], w: usize, h: usize, level: f32, hot: bool, screen: &str) -> Vec<u8> {
+    if w < 2 || h < 2 {
+        return vec![0u8; w * h * 3];
+    }
     let (neon, hotc, glow_c, axis) = if screen == "gb" { GB } else { RED };
     let mut img = vec![0.0f32; h * w * 3];
     let mid = (h as f64 - 1.0) / 2.0;
@@ -177,5 +180,13 @@ mod tests {
         assert!((percentile(&mut v, 99.9) - 999.0).abs() < 1e-3);
         let mut w = vec![1.0f32, 2.0, 3.0, 4.0];
         assert!((percentile(&mut w, 50.0) - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tiny_tile_returns_blank_without_panicking() {
+        assert_eq!(draw(&[], 0, 0, 1.0, false, ""), Vec::<u8>::new());
+        assert_eq!(draw(&[0.0, 0.0], 1, 1, 1.0, false, ""), vec![0, 0, 0]);
+        assert_eq!(draw(&[0.0, 0.0, 0.0, 0.0], 2, 1, 1.0, false, ""), vec![0; 6]);
+        assert_eq!(draw(&[0.0, 0.0], 1, 2, 1.0, false, ""), vec![0; 6]);
     }
 }

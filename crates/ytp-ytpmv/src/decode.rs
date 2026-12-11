@@ -1,13 +1,114 @@
 //! Decoding source audio and video through the ffmpeg CLI
 //! (`pitch.decode_audio` and `Sample._frames_ffmpeg`).
 
-use std::path::Path;
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, UNIX_EPOCH};
 
 use ytp_media::proc::{run, trim_stderr, RunError};
 
 use crate::{Error, Result, FPS, SR};
+
+const FRAME_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct FrameCacheKey {
+    path: PathBuf,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    file_len: u64,
+    offset_ms: u64,
+    duration_ms: u64,
+    w: usize,
+    h: usize,
+    cover: bool,
+    pa_bits: u64,
+    fps: usize,
+}
+
+#[derive(Default)]
+struct FrameCache {
+    entries: VecDeque<(FrameCacheKey, Arc<Frames>, usize)>,
+    bytes: usize,
+}
+
+impl FrameCache {
+    fn get(&mut self, key: &FrameCacheKey) -> Option<Arc<Frames>> {
+        let pos = self.entries.iter().position(|(k, _, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let out = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(out)
+    }
+
+    fn insert(&mut self, key: FrameCacheKey, frames: Arc<Frames>, budget: usize) {
+        let size = frames.data.len();
+        if size > budget {
+            return;
+        }
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| *k == key) {
+            if let Some((_, _, old_size)) = self.entries.remove(pos) {
+                self.bytes = self.bytes.saturating_sub(old_size);
+            }
+        }
+        while self.bytes + size > budget {
+            let Some((_, _, old_size)) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(old_size);
+        }
+        self.bytes += size;
+        self.entries.push_back((key, frames, size));
+    }
+}
+
+fn frame_cache() -> &'static Mutex<FrameCache> {
+    static CACHE: OnceLock<Mutex<FrameCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(FrameCache::default()))
+}
+
+fn in_flight_map() -> &'static Mutex<HashMap<FrameCacheKey, Arc<Mutex<()>>>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashMap<FrameCacheKey, Arc<Mutex<()>>>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_key(
+    path: &Path,
+    offset: f64,
+    duration: f64,
+    w: usize,
+    h: usize,
+    cover: bool,
+    pixel_aspect: f64,
+) -> FrameCacheKey {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let (mtime_secs, mtime_nanos, file_len) = std::fs::metadata(&canon)
+        .ok()
+        .map(|m| {
+            let (secs, nanos) = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()));
+            (secs, nanos, m.len())
+        })
+        .unwrap_or((0, 0, 0));
+    FrameCacheKey {
+        path: canon,
+        mtime_secs,
+        mtime_nanos,
+        file_len,
+        offset_ms: (offset.max(0.0) * 1000.0).round() as u64,
+        duration_ms: ((duration + 0.1).max(0.0) * 1000.0).round() as u64,
+        w,
+        h,
+        cover,
+        pa_bits: pixel_aspect.to_bits(),
+        fps: FPS,
+    }
+}
 
 fn run_err(e: RunError, ffmpeg: &Path) -> Error {
     match e {
@@ -73,6 +174,54 @@ pub fn decode_video(
     cover: bool,
     pixel_aspect: f64,
     keep_going: &dyn Fn() -> bool,
+) -> Result<Arc<Frames>> {
+    let w = w.max(2);
+    let h = h.max(2);
+    let key = cache_key(path, offset, duration, w, h, cover, pixel_aspect);
+    let cached = frame_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key);
+    if let Some(cached) = cached {
+        return Ok(cached);
+    }
+
+    let flight = {
+        let mut map = in_flight_map().lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(key.clone()).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    };
+    let _flight_guard = flight.lock().unwrap_or_else(|e| e.into_inner());
+
+    let cached = frame_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&key);
+    let res = if let Some(cached) = cached {
+        Ok(cached)
+    } else {
+        decode_video_uncached(ffmpeg, path, offset, duration, w, h, cover, pixel_aspect, keep_going).map(|frames| {
+            let arc = Arc::new(frames);
+            frame_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key.clone(), Arc::clone(&arc), FRAME_CACHE_BYTES);
+            arc
+        })
+    };
+
+    {
+        let mut map = in_flight_map().lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::strong_count(&flight) == 2 {
+            map.remove(&key);
+        }
+    }
+    res
+}
+
+fn decode_video_uncached(
+    ffmpeg: &Path,
+    path: &Path,
+    offset: f64,
+    duration: f64,
+    w: usize,
+    h: usize,
+    cover: bool,
+    pixel_aspect: f64,
+    keep_going: &dyn Fn() -> bool,
 ) -> Result<Frames> {
     let bound = if cover { "max" } else { "min" };
     let pa = pixel_aspect;
@@ -101,4 +250,71 @@ pub fn decode_video(
     let mut data = out.stdout;
     data.truncate(n * size);
     Ok(Frames { n, w, h, data })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_key(id: u64) -> FrameCacheKey {
+        FrameCacheKey {
+            path: PathBuf::from(format!("clip_{id}.mp4")),
+            mtime_secs: id,
+            mtime_nanos: 0,
+            file_len: 100,
+            offset_ms: 0,
+            duration_ms: 1000,
+            w: 4,
+            h: 4,
+            cover: true,
+            pa_bits: 1.0f64.to_bits(),
+            fps: FPS,
+        }
+    }
+
+    #[test]
+    fn frame_cache_evicts_lru_within_budget() {
+        let mut cache = FrameCache::default();
+        let f1 = Arc::new(Frames { n: 1, w: 2, h: 2, data: vec![1; 40] });
+        let f2 = Arc::new(Frames { n: 1, w: 2, h: 2, data: vec![2; 40] });
+        let f3 = Arc::new(Frames { n: 1, w: 2, h: 2, data: vec![3; 40] });
+        let k1 = dummy_key(1);
+        let k2 = dummy_key(2);
+        let k3 = dummy_key(3);
+
+        cache.insert(k1.clone(), f1, 80);
+        cache.insert(k2.clone(), f2, 80);
+        // Touch k1 so k2 becomes LRU.
+        assert!(cache.get(&k1).is_some());
+        cache.insert(k3.clone(), f3, 80);
+
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k3).is_some());
+        assert_eq!(cache.bytes, 80);
+    }
+
+    #[test]
+    fn decode_video_clamps_zero_dims_and_caches() {
+        if !Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success()) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("tiny.mp4");
+        let ok = Command::new("ffmpeg")
+            .args([
+                "-y", "-v", "error", "-nostdin", "-f", "lavfi", "-i", "color=c=red:size=16x16:rate=25:d=0.4",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            ])
+            .arg(&src)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+
+        let a = decode_video(Path::new("ffmpeg"), &src, 0.0, 0.2, 0, 0, true, 1.0, &|| true).unwrap();
+        assert_eq!((a.w, a.h), (2, 2));
+        let b = decode_video(Path::new("ffmpeg"), &src, 0.0, 0.2, 1, 1, true, 1.0, &|| true).unwrap();
+        assert!(Arc::ptr_eq(&a, &b));
+    }
 }

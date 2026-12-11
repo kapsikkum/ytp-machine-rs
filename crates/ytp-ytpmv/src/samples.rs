@@ -168,6 +168,19 @@ pub struct Sample {
     segments: Vec<Segment>,
 }
 
+fn mp4_lock(path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = path.canonicalize().unwrap_or_else(|_| {
+        match (path.parent().and_then(|p| p.canonicalize().ok()), path.file_name()) {
+            (Some(dir), Some(name)) => dir.join(name),
+            _ => path.to_path_buf(),
+        }
+    });
+    let mut g = map.lock().unwrap_or_else(|e| e.into_inner());
+    g.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+}
+
 impl Sample {
     pub fn duration(&self) -> f64 {
         self.voice.duration()
@@ -190,6 +203,12 @@ impl Sample {
         if self.mp4.is_file() {
             return Ok(());
         }
+        let _ = std::fs::create_dir_all(env.samples_dir);
+        let lock = mp4_lock(&self.mp4);
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.mp4.is_file() {
+            return Ok(());
+        }
         render_segments(env, &self.segments, &self.mp4, keep_going)
     }
 
@@ -207,7 +226,7 @@ impl Sample {
         cover: bool,
         pixel_aspect: f64,
         keep_going: &dyn Fn() -> bool,
-    ) -> Result<Frames> {
+    ) -> Result<Arc<Frames>> {
         if self.segments.is_empty() {
             return msg("this sample has no picture");
         }
@@ -555,7 +574,12 @@ impl Bank {
             let source = if segments.len() > 1 { "spliced".to_string() } else { String::new() };
             let mp4 = self.mp4_path(env, &text, take, &segments);
             if !mp4.is_file() {
-                render_segments(env, &segments, &mp4, keep_going)?;
+                let _ = std::fs::create_dir_all(env.samples_dir);
+                let lock = mp4_lock(&mp4);
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !mp4.is_file() {
+                    render_segments(env, &segments, &mp4, keep_going)?;
+                }
             }
             let x = decode_audio(env.ffmpeg, &mp4.to_string_lossy(), None, None, keep_going)
                 .ok()
@@ -654,5 +678,15 @@ mod tests {
         extract_sample_video(&src, 0.25, 1.0, &out).unwrap();
         assert!(out.is_file());
         assert!(std::fs::metadata(&out).unwrap().len() > 1000);
+    }
+
+    #[test]
+    fn mp4_lock_canonicalizes_same_file_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("ytpmv_sample_abc123.mp4");
+        let b = dir.path().join(".").join("ytpmv_sample_abc123.mp4");
+        let la = mp4_lock(&a);
+        let lb = mp4_lock(&b);
+        assert!(Arc::ptr_eq(&la, &lb));
     }
 }
