@@ -216,7 +216,7 @@ pub fn render_preview(
     if !(start.is_finite() && duration.is_finite() && start >= 0.0 && duration > 0.0) {
         return Err(Error::Invalid("a preview needs start >= 0 and duration > 0".into()));
     }
-    let mut seq = sequence::plan(env, project, Some((start, start + duration)))?;
+    let mut seq = sequence::plan_with(env, project, Some((start, start + duration)), true)?;
     let mut proxied = 0;
     if let Some(cache) = proxy {
         for seg in &mut seq.segments {

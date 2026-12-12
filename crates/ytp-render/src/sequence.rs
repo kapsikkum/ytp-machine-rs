@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use ytp_core::{Clip, ClipSource, Effect, Place, Project, Track, TrackKind};
-use ytp_media::{RenderJob, Renderer};
+use ytp_media::{Quick, RenderJob, Renderer};
 use ytp_splice::{segment_of_clip, AudioCache, GenerationOptions, Locator, NoAudio, Segment};
 
 use crate::overlay::{self, Overlay};
@@ -79,6 +79,9 @@ pub struct Sequence {
 #[derive(Default)]
 struct Made {
     files: Vec<PathBuf>,
+    /// Whole-clip renders of non-linear layers, per (track, clip id), so a
+    /// long clip over many short ones is rendered once.
+    layers: std::collections::HashMap<(usize, String), PathBuf>,
 }
 
 impl Made {
@@ -139,7 +142,9 @@ impl Env<'_> {
         if path.metadata().is_ok_and(|m| m.len() > 0) {
             return Ok(path);
         }
-        let tmp = self.work_dir.join(format!("filler-{FILLER_SECONDS}s.{}.tmp.mp4", std::process::id()));
+        static FILLER_TMP: AtomicU64 = AtomicU64::new(0);
+        let n = FILLER_TMP.fetch_add(1, Ordering::Relaxed);
+        let tmp = self.work_dir.join(format!("filler-{FILLER_SECONDS}s.{}-{n}.tmp.mp4", std::process::id()));
         let mut cmd = std::process::Command::new(&self.renderer.tools().ffmpeg);
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
             .arg(format!("color=c=black:s=480x270:r=25:d={FILLER_SECONDS}"))
@@ -277,11 +282,15 @@ fn spans_of(items: &[VItem]) -> Vec<((f64, f64), Vec<usize>)> {
             _ => spans.push(((a, b), active)),
         }
     }
+    // A stretch under a frame has no picture to composite (its layers would
+    // render with zero video frames): leave it to the clips themselves.
+    spans.retain(|((a, b), _)| b - a >= FRAME - 1e-9);
     spans
 }
 
 /// The run with each overlapping stretch replaced by a composite and every
 /// clip cut around the stretches that cover it.
+#[allow(clippy::too_many_arguments)]
 fn layered<'a>(
     env: &Env,
     items: &[VItem<'a>],
@@ -289,12 +298,13 @@ fn layered<'a>(
     window: Option<(f64, f64)>,
     frame: (u32, u32),
     captions: bool,
+    preview: bool,
     made: &mut Made,
 ) -> Result<Vec<Piece<'a>>, Error> {
     let mut pieces: Vec<Piece<'a>> = Vec::new();
     for ((a, b), set) in spans {
         let layers: Vec<&VItem> = set.iter().map(|&k| &items[k]).collect();
-        let seg = composite(env, *a, b - a, &layers, frame, captions, made)?;
+        let seg = composite(env, *a, b - a, &layers, frame, captions, preview, made)?;
         pieces.push(Piece { start: *a, dur: b - a, seg, clip: None, own: true });
     }
     for (k, it) in items.iter().enumerate() {
@@ -321,14 +331,24 @@ fn layered<'a>(
             if spans.iter().any(|((x, y), set)| set.contains(&k) && a >= *x - 1e-9 && b <= *y + 1e-9) {
                 continue;
             }
-            pieces.push(piece_of(env, it, a, b, frame, captions, made)?);
+            pieces.push(piece_of(env, it, a, b, frame, captions, preview, made)?);
         }
     }
     Ok(pieces)
 }
 
 /// `[start, end)` of clip `it` as a piece of the run.
-fn piece_of<'a>(env: &Env, it: &VItem<'a>, a: f64, b: f64, frame: (u32, u32), captions: bool, made: &mut Made) -> Result<Piece<'a>, Error> {
+#[allow(clippy::too_many_arguments)]
+fn piece_of<'a>(
+    env: &Env,
+    it: &VItem<'a>,
+    a: f64,
+    b: f64,
+    frame: (u32, u32),
+    captions: bool,
+    preview: bool,
+    made: &mut Made,
+) -> Result<Piece<'a>, Error> {
     if a <= it.start + 1e-9 && b >= it.start + it.dur - 1e-9 {
         return Ok(Piece { start: it.start, dur: it.dur, seg: it.seg.clone(), clip: Some(it.clip), own: false });
     }
@@ -341,7 +361,7 @@ fn piece_of<'a>(env: &Env, it: &VItem<'a>, a: f64, b: f64, frame: (u32, u32), ca
         seg.length = Some(b - a);
         return Ok(Piece { start: a, dur: b - a, seg, clip: None, own: false });
     }
-    let seg = composite(env, a, b - a, &[it], frame, captions, made)?;
+    let seg = composite(env, a, b - a, &[it], frame, captions, preview, made)?;
     Ok(Piece { start: a, dur: b - a, seg, clip: None, own: true })
 }
 
@@ -352,12 +372,23 @@ fn piece_of<'a>(env: &Env, it: &VItem<'a>, a: f64, b: f64, frame: (u32, u32), ca
 ///
 /// `captions` burns each layer's own caption into that layer's file before it
 /// is scaled and overlaid, so the text travels with its picture.
-fn composite(env: &Env, start: f64, dur: f64, layers: &[&VItem], frame: (u32, u32), captions: bool, made: &mut Made) -> Result<Segment, Error> {
+#[allow(clippy::too_many_arguments)]
+fn composite(
+    env: &Env,
+    start: f64,
+    dur: f64,
+    layers: &[&VItem],
+    frame: (u32, u32),
+    captions: bool,
+    preview: bool,
+    made: &mut Made,
+) -> Result<Segment, Error> {
     std::fs::create_dir_all(env.work_dir).map_err(|e| Error::Failed(format!("cannot make {}: {e}", env.work_dir.display())))?;
     let options = GenerationOptions::default();
     let audio = AudioCache::new(&NoAudio);
     let mut files: Vec<PathBuf> = Vec::new();
     let mut offsets: Vec<f64> = Vec::new();
+    let mut temp: Vec<bool> = Vec::new();
     for (k, it) in layers.iter().enumerate() {
         let d0 = (start - it.start).max(0.0);
         let mut seg = it.seg.clone();
@@ -372,34 +403,59 @@ fn composite(env: &Env, start: f64, dur: f64, layers: &[&VItem], frame: (u32, u3
             // Not a straight cut: render the clip and trim it back here.
             d0
         };
+        // A non-linear layer is the clip rendered whole: one render serves
+        // every span the clip sits in, so it is kept for the plan's life.
+        let shared = !linear(it.clip);
+        let key = (it.track, it.clip.id.to_string());
+        if shared {
+            if let Some(p) = made.layers.get(&key).filter(|p| p.is_file()) {
+                files.push(p.clone());
+                offsets.push(offset);
+                temp.push(false);
+                continue;
+            }
+        }
         let path = scratch(env, &format!("pip-{k}"));
         // Removed right after the mux below; `made` is only the backstop if a
         // layer render or the mux fails part-way.
         made.keep(&path);
-        let job = RenderJob {
-            segments: std::slice::from_ref(&seg),
-            options: &options,
-            captions,
-            out: &path,
-            audio: &audio,
-            max_height: 0,
-            encoder: None,
-            finish: false,
-            cancel: None,
-        };
-        env.renderer.render(&job, &|_, _, _| true)?;
+        if preview {
+            let quick = Quick { skip: 0.0, length: seg.length.unwrap_or(dur), crf: 30 };
+            env.renderer
+                .render_quick(std::slice::from_ref(&seg), &options, captions, &audio, &path, &quick, &|_, _, _| true)?;
+        } else {
+            let job = RenderJob {
+                segments: std::slice::from_ref(&seg),
+                options: &options,
+                captions,
+                out: &path,
+                audio: &audio,
+                max_height: 0,
+                encoder: None,
+                finish: false,
+                cancel: None,
+            };
+            env.renderer.render(&job, &|_, _, _| true)?;
+        }
+        if shared {
+            made.layers.insert(key, path.clone());
+        }
         files.push(path);
         offsets.push(offset);
+        temp.push(!shared);
     }
     let path = scratch(env, "pip");
     made.keep(&path);
     let places: Vec<Option<Place>> = layers.iter().map(|it| it.clip.place.clone()).collect();
     let done = overlay_layers(env, &files, &offsets, &places, dur, frame, &path);
-    // The layer files are only inputs to the mux above, which has returned:
-    // free them now rather than holding several full renders on disk. The
-    // composite `path` is the plan's own file and goes with the plan.
-    for f in &files {
-        let _ = std::fs::remove_file(f);
+    // The linear layer files are only inputs to the mux above, which has
+    // returned: free them now rather than holding several renders on disk.
+    // Shared whole-clip renders stay for the next span; the composite `path`
+    // is the plan's own file. All go with the plan.
+    for (f, t) in files.iter().zip(&temp) {
+        if *t {
+            let _ = std::fs::remove_file(f);
+        }
     }
     done?;
     Ok(Segment {
@@ -430,7 +486,16 @@ fn overlay_layers(
     out: &Path,
 ) -> Result<(), Error> {
     let n = files.len();
-    let cut = |k: usize| format!("trim=start={:.4}:end={:.4}", offsets[k], offsets[k] + length);
+    // `tpad` holds the last frame so a layer that is a hair short (or whose
+    // only picture is cut away by the trim) still has video; the trim keeps
+    // at least one frame so `:v` never ends up empty.
+    let cut = |k: usize| {
+        format!(
+            "tpad=stop_mode=clone:stop_duration=0.25,trim=start={:.4}:end={:.4}",
+            offsets[k],
+            offsets[k] + length.max(FRAME)
+        )
+    };
     let sound = |k: usize| format!("[{k}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS", offsets[k], offsets[k] + length);
     let mut graph: Vec<String> = vec![format!("[0:v]{},setpts=PTS-STARTPTS[b0]", cut(0))];
     if n == 1 {
@@ -450,11 +515,13 @@ fn overlay_layers(
             "{inputs}amix=inputs={n}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95:level=false[aout]"
         ));
     }
+    let _ = frame;
     for k in 1..n {
         match places.get(k).and_then(|p| p.as_ref()) {
             // A placed layer: its own box, in fractions of the frame. The
             // scale is even (yuv420p needs that) and never zero, so a third of
-            // a frame stays a third and a sliver stays visible.
+            // a frame stays a third and a sliver stays visible. Layers are the
+            // base's own size, so `iw`/`main_w` agree at any canvas size.
             Some(place) => {
                 let (fx, fy) = (frac(place.x), frac(place.y));
                 let (fw, fh) = (frac(place.w), frac(place.h));
@@ -462,12 +529,7 @@ fn overlay_layers(
                     "[{k}:v]{},setpts=PTS-STARTPTS,scale=w='max(2,trunc(iw*{fw}/2)*2)':h='max(2,trunc(ih*{fh}/2)*2)'[t{k}]",
                     cut(k)
                 ));
-                graph.push(format!(
-                    "[b{}][t{k}]overlay=x='round({fx}*{})':y='round({fy}*{})'[b{k}]",
-                    k - 1,
-                    frame.0,
-                    frame.1
-                ));
+                graph.push(format!("[b{}][t{k}]overlay=x='round({fx}*main_w)':y='round({fy}*main_h)'[b{k}]", k - 1));
             }
             // No place: the default box. Every layer is the renderer's own
             // frame, so iw/2 is half the picture and main_w is the frame.
@@ -531,6 +593,12 @@ fn scratch(env: &Env, tag: &str) -> PathBuf {
 /// Lay the project out for the sequence renderer. `window` is `(start, end)`
 /// in project seconds; `None` plans the whole project.
 pub fn plan(env: &Env, project: &Project, window: Option<(f64, f64)>) -> Result<Sequence, Error> {
+    plan_with(env, project, window, false)
+}
+
+/// [`plan`], with `preview` set the composites are rendered small and fast
+/// (480x270, ultrafast) instead of at full quality.
+pub fn plan_with(env: &Env, project: &Project, window: Option<(f64, f64)>, preview: bool) -> Result<Sequence, Error> {
     if project.tracks.iter().any(|t| t.generated) {
         return Err(Error::Invalid("this project is played by its generator, not as a sequence".into()));
     }
@@ -595,7 +663,7 @@ pub fn plan(env: &Env, project: &Project, window: Option<(f64, f64)>) -> Result<
             *a = (*a).max(w0);
             *b = (*b).min(w1);
         }
-        spans.retain(|((a, b), _)| *b - *a > 1e-6);
+        spans.retain(|((a, b), _)| *b - *a >= FRAME - 1e-9);
     }
     // Composites made below are the plan's own files: the render reads them
     // after `plan` returns, so nothing but the plan may remove them.
@@ -603,7 +671,7 @@ pub fn plan(env: &Env, project: &Project, window: Option<(f64, f64)>) -> Result<
     let mut pieces: Vec<Piece> = if spans.is_empty() {
         items.into_iter().map(|it| Piece { start: it.start, dur: it.dur, seg: it.seg, clip: Some(it.clip), own: false }).collect()
     } else {
-        layered(env, &items, &spans, window, frame, project.captions, &mut made)?
+        layered(env, &items, &spans, window, frame, project.captions, preview, &mut made)?
     };
     pieces.sort_by(|a, b| a.start.total_cmp(&b.start));
 
@@ -653,6 +721,14 @@ pub fn plan(env: &Env, project: &Project, window: Option<(f64, f64)>) -> Result<
         segments.push(p.seg);
     }
     fill(w1 - cursor, &mut segments)?;
+    if segments.is_empty() {
+        // Every piece was a sliver: still hand the renderer something to play.
+        let path = match filler_path.take() {
+            Some(p) => p,
+            None => env.filler()?,
+        };
+        segments.extend(fillers(&path, (w1 - w0).max(FRAME)));
+    }
 
     let mut overlays = Vec::new();
     for track in project.tracks.iter().filter(|t| t.kind == TrackKind::Audio) {

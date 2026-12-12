@@ -156,7 +156,11 @@ impl AppState {
         let (events, _) = broadcast::channel(256);
         let jobs = Jobs::new(&config.data_dir, config.job_workers, events.clone());
         let media = crate::media::Service::new(&config.data_dir);
-        let projects = crate::projects::Service::new(&config.data_dir, ffmpeg.clone(), encoder.clone());
+        // ClipCache is not Clone: the projects renderer opens a second handle on the same
+        // content-addressed directory so previews reuse cut clips too.
+        let project_cache = (config.clip_cache_mb > 0)
+            .then(|| ClipCache::new(config.data_dir.join("cache").join("clips"), config.clip_cache_mb << 20, ffmpeg.clone()));
+        let projects = crate::projects::Service::new(&config.data_dir, ffmpeg.clone(), encoder.clone(), project_cache);
         let synth = Arc::new(ytp_synth::SynthEngine::new(config.data_dir.clone(), ffmpeg.clone()));
         let ytpmv = crate::ytpmv::Service::new(&config.data_dir, ffmpeg);
         let runtime_settings = RwLock::new(RuntimeSettings {

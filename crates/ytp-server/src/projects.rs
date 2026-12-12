@@ -95,7 +95,7 @@ pub struct Service {
 }
 
 impl Service {
-    pub fn new(data_dir: &Path, ffmpeg: PathBuf, encoder: Arc<ytp_encode::Encoder>) -> Self {
+    pub fn new(data_dir: &Path, ffmpeg: PathBuf, encoder: Arc<ytp_encode::Encoder>, clip_cache: Option<ytp_media::ClipCache>) -> Self {
         let cache = data_dir.join("cache");
         let preview_dir = cache.join("preview");
         // A preview being written when the server stopped.
@@ -111,8 +111,12 @@ impl Service {
         // directory is from a process that died; nothing is running yet.
         let swept = sweep_scratch(&work_dir);
         tracing::info!(files = swept, dir = %work_dir.display(), "cleared scratch a previous server left in the work directory");
+        let mut renderer = FfmpegRenderer::new(ffmpeg.clone());
+        if let Some(c) = clip_cache {
+            renderer = renderer.with_cache(c);
+        }
         Self {
-            renderer: FfmpegRenderer::new(ffmpeg.clone()),
+            renderer,
             proxy: ProxyCache::new(cache.join("proxy"), PROXY_CACHE_BYTES, encoder),
             ffmpeg,
             work_dir,

@@ -56,6 +56,8 @@
   let shows = 0;
   let timer: ReturnType<typeof setInterval> | undefined;
   let seen = '\u0000';
+  let showTimer: ReturnType<typeof setTimeout> | undefined;
+  let versionTimer: ReturnType<typeof setTimeout> | undefined;
 
   let loop = $state(false);
   let rate = $state(1);
@@ -96,7 +98,10 @@
         entry.url = URL.createObjectURL(blob);
       },
       (e) => {
-        if (!abort.signal.aborted) entry.err = errorText(e);
+        if (abort.signal.aborted) return;
+        entry.err = errorText(e);
+        // never cache failures: scrubbing away and back must retry
+        if (cache.get(idx) === entry) cache.delete(idx);
       }
     );
     cache.set(idx, entry);
@@ -127,10 +132,46 @@
 
   function metadata(v: HTMLVideoElement): Promise<void> {
     if (v.readyState >= 1) return Promise.resolve();
-    return new Promise((resolve) => v.addEventListener('loadedmetadata', () => resolve(), { once: true }));
+    return new Promise((resolve, reject) => {
+      const done = (fn: () => void) => {
+        clearTimeout(t);
+        v.removeEventListener('loadedmetadata', onOk);
+        v.removeEventListener('error', onErr);
+        fn();
+      };
+      const onOk = () => done(resolve);
+      const onErr = () => done(() => reject(new Error('the preview video could not be read')));
+      const t = setTimeout(() => done(() => reject(new Error('the preview video timed out'))), 10000);
+      v.addEventListener('loadedmetadata', onOk);
+      v.addEventListener('error', onErr);
+    });
+  }
+
+  function cancelPending() {
+    clearTimeout(showTimer);
+    showTimer = undefined;
+  }
+
+  /** Scrub target: fetch at once while playing, debounced while paused. */
+  function showSoon(idx: number, offset: number) {
+    cancelPending();
+    if (playing) {
+      void show(idx, offset);
+      return;
+    }
+    showTimer = setTimeout(() => {
+      showTimer = undefined;
+      void show(idx, offset);
+    }, 120);
+  }
+
+  function retry() {
+    const idx = Math.min(count - 1, Math.floor(Math.max(0, playhead) / WINDOW));
+    void show(idx, Math.max(0, playhead - idx * WINDOW));
   }
 
   function preloadNext(idx: number) {
+    if (!playing) return;
     const n = ensure(idx + 1);
     if (!n) return;
     void n.done.then(() => {
@@ -141,7 +182,13 @@
 
   /** Put window `idx` on screen at `offset` seconds into it. */
   async function show(idx: number, offset: number) {
+    cancelPending();
     const token = ++shows;
+    // abort stale in-flight fetches (keep idx+1 only while playing)
+    for (const [i, x] of [...cache]) {
+      if (i === idx || (playing && i === idx + 1)) continue;
+      if (!x.url && !x.err) drop(i, x);
+    }
     const e = ensure(idx);
     if (!e) return;
     buffering = true;
@@ -159,7 +206,15 @@
     const v = videos[front];
     current = idx;
     if (v.src !== e.url) v.src = e.url;
-    await metadata(v);
+    try {
+      await metadata(v);
+    } catch (err) {
+      if (token !== shows) return;
+      buffering = false;
+      error = errorText(err);
+      playing = false;
+      return;
+    }
     if (token !== shows) return;
     applyMediaSettings();
     v.currentTime = Math.min(offset, Math.max(0, (v.duration || offset) - 0.04));
@@ -177,7 +232,7 @@
       v.currentTime = Math.max(0, t - idx * WINDOW);
       if (playing) void v.play().catch(() => (playing = false));
     } else {
-      void show(idx, t - idx * WINDOW);
+      showSoon(idx, t - idx * WINDOW);
     }
   }
 
@@ -239,6 +294,7 @@
       else if (!buffering) {
         applyMediaSettings();
         void videos[front].play().catch(() => (playing = false));
+        preloadNext(current);
       }
     });
     timer = setInterval(tick, 60);
@@ -260,15 +316,22 @@
     const v = `${version}|${ready}`;
     if (v === seen) return;
     seen = v;
-    untrack(() => {
-      clear();
-      error = '';
-      if (ready) void show(Math.min(count - 1, Math.floor(playhead / WINDOW)), playhead % WINDOW);
-    });
+    clearTimeout(versionTimer);
+    versionTimer = setTimeout(() => {
+      versionTimer = undefined;
+      untrack(() => {
+        cancelPending();
+        clear();
+        error = '';
+        if (ready) void show(Math.min(count - 1, Math.floor(playhead / WINDOW)), playhead % WINDOW);
+      });
+    }, 250);
   });
 
   onDestroy(() => {
     clearInterval(timer);
+    clearTimeout(versionTimer);
+    cancelPending();
     clear();
   });
 
@@ -412,7 +475,7 @@
         <span>open a project from the Say or Song page, or add clips to the timeline</span>
       </div>
     {:else if error}
-      <div class="over err">{error}</div>
+      <div class="over err">{error} <button type="button" class="retry" onclick={retry}>Retry</button></div>
     {:else if buffering}
       <div class="over">rendering preview…</div>
     {/if}
@@ -459,6 +522,7 @@
   video.hidden { visibility: hidden; }
   .over { position: absolute; left: .6rem; bottom: .5rem; padding: .15rem .5rem; border-radius: 4px; background: rgba(0, 0, 0, .65); color: var(--dim); font-size: .7rem; pointer-events: none; }
   .over.err { color: var(--red); }
+  .over.err .retry { pointer-events: auto; min-height: 0; margin-left: .3rem; padding: 0 .4rem; font-size: .68rem; border-radius: 3px; cursor: pointer; }
   .empty { display: flex; flex-direction: column; gap: .4rem; text-align: center; padding: 1rem; color: var(--dim); font-size: .75rem; }
   .empty b { font-family: Impact, 'Arial Black', sans-serif; font-weight: 400; letter-spacing: 1px; font-size: 1.3rem; color: var(--line-2); }
 
