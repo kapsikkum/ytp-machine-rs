@@ -355,12 +355,19 @@ Environment (all optional; a platform is on when its credentials are set, or for
 | `YTP_DISCORD_DEFAULT_ROLE`, `YTP_DISCORD_PREFIX` | role / prefix overrides |
 | `YTP_DISCORD_PREFIX_COMMANDS` | also answer `!ytp ...` messages (needs the Message Content intent) |
 | `YTP_DISCORD_MESSAGE_CONTENT` | ask for the Message Content intent so MIDI files posted in a channel are remembered |
+| `YTP_DISCORD_USER_INSTALL` | register `/ytp` for user installs too (default on): usable in bot DMs, group DMs, and guilds the invoking user installed the app into. Needs "User Install" in the developer portal; without it registration falls back to guilds + bot DMs |
 
 Commands: `say`, `mv`, `mv info`, `voices`, `voice <name>`, `queue`, `help` — as `!ytp <command>`
 on Matrix, and as slash commands on Discord (`/ytp say text [subs]`, `/ytp mv [midi] [parts]
 [max]`, `/ytp mv-info [midi]`, `/ytp voices`, `/ytp voice name`, `/ytp queue`, `/ytp help`).
+Discord slash commands are registered globally for guilds and DMs: in servers the bot is
+installed into, in a DM with the bot, and — with a user install — in group DMs and servers the
+invoking user installed the app into themselves. No prefix or privileged intent is needed for
+slash commands. The same allow-lists gate every context (`YTP_DISCORD_GUILDS` alone does not
+open DMs; add the user to `YTP_DISCORD_USERS`), and in DMs the user's roles come from guilds
+shared with the bot, else the default role.
 Results are encoded with the `matrix` preset, or `discord-10mb` / `discord-25mb` / `discord-50mb`
-by the guild's boost tier. Permissions needed by the chat user's mapped role: `say` generate.ytp;
+by the guild's boost tier (DMs and group DMs get `discord-10mb`). Permissions needed by the chat user's mapped role: `say` generate.ytp;
 `mv` generate.ytpmv + export.render; `mv info` generate.ytpmv; `voices` corpus.read; `voice`
 corpus.edit (the bots share one voice, in memory, reset on restart).
 

@@ -519,6 +519,8 @@ pub struct DiscordConfigOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_content: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_install: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guilds: Option<Vec<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channels: Option<Vec<u64>>,
@@ -534,6 +536,7 @@ impl DiscordConfigOverride {
             || self.prefix.is_some()
             || self.prefix_commands.is_some()
             || self.message_content.is_some()
+            || self.user_install.is_some()
             || self.guilds.is_some()
             || self.channels.is_some()
             || self.users.is_some()
@@ -791,6 +794,9 @@ fn resolve_settings(data_dir: &Path) -> ResolvedSettings {
         }
         if let Some(v) = d_o.message_content {
             discord_view.message_content = v;
+        }
+        if let Some(v) = d_o.user_install {
+            discord_view.user_install = v;
         }
         if discord_view.prefix_commands {
             discord_view.message_content = true;
@@ -1060,6 +1066,7 @@ fn spawn_discord(st: &AppState, settings: &Settings, run: &Run) {
         "prefix": d.prefix,
         "prefix_commands": d.prefix_commands,
         "message_content_intent": d.message_content,
+        "slash_user_install": d.user_install,
         "guilds": d.guilds.len(),
         "channels": d.channels.len(),
         "users": d.users.len(),
@@ -1239,6 +1246,7 @@ async fn build_bots_response(st: &AppState) -> ApiResult<Value> {
                 "prefix": d.prefix,
                 "prefix_commands": d.prefix_commands,
                 "message_content": d.message_content,
+                "user_install": d.user_install,
                 "guilds": sorted_u64s(&d.guilds),
                 "channels": sorted_u64s(&d.channels),
                 "users": sorted_u64s(&d.users),
@@ -1324,6 +1332,7 @@ pub struct DiscordConfigPatch {
     pub prefix: Option<String>,
     pub prefix_commands: Option<bool>,
     pub message_content: Option<bool>,
+    pub user_install: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_opt_u64_vec")]
     pub guilds: Option<Vec<u64>>,
     #[serde(default, deserialize_with = "deserialize_opt_u64_vec")]
@@ -1494,6 +1503,9 @@ fn apply_config_patch(cfg: &mut BotsConfigFile, patch: BotsConfigPatch) -> ApiRe
         }
         if let Some(b) = pd.message_content {
             d.message_content = Some(b);
+        }
+        if let Some(b) = pd.user_install {
+            d.user_install = Some(b);
         }
         if let Some(guilds) = pd.guilds {
             d.guilds = Some(guilds);
@@ -1724,6 +1736,7 @@ mod tests {
                 "enabled": true,
                 "token": "disc1",
                 "prefix_commands": true,
+                "user_install": false,
                 "guilds": [111, "222"],
                 "channels": [333],
                 "users": [444],
@@ -1771,6 +1784,7 @@ mod tests {
         assert_eq!(d.token, "disc1");
         assert!(d.prefix_commands);
         assert!(d.message_content);
+        assert!(!d.user_install);
         assert!(d.guilds.contains("111"));
         assert!(d.guilds.contains("222"));
         assert_eq!(d.roles.get("555").map(String::as_str), Some("creator"));

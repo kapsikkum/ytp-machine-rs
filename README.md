@@ -197,9 +197,10 @@ ytp-machine user create bot --role creator
 #### Discord
 
 1. Create an application at <https://discord.com/developers/applications> and copy the bot token into `YTP_DISCORD_TOKEN`.
-   - Slash commands need no privileged intents.
+   - Slash commands need no privileged intents, and no `!ytp` prefix.
+   - Under **Installation -> Installation Contexts**, enable **Guild Install** and **User Install** so `/ytp` also works outside servers the bot is invited to (DMs, group DMs, servers a user installs the app into themselves). Under **Default Install Settings** give the guild install the `bot` + `applications.commands` scopes and the user install the `applications.commands` scope.
    - To enable `!ytp ...` prefix commands or remember channel MIDI uploads for `/ytp mv`, enable **Message Content Intent** in the Discord portal and set `YTP_DISCORD_PREFIX_COMMANDS=1` (or `YTP_DISCORD_MESSAGE_CONTENT=1` for MIDI memory only).
-2. Invite the bot via **OAuth2 -> URL Generator** with scopes `bot` + `applications.commands` and permissions *View Channels*, *Send Messages*, *Attach Files*, *Read Message History* (plus *Add Reactions* for `!ytp` 👀 acknowledgements).
+2. Invite the bot via **OAuth2 -> URL Generator** with scopes `bot` + `applications.commands` and permissions *View Channels*, *Send Messages*, *Attach Files*, *Read Message History* (plus *Add Reactions* for `!ytp` 👀 acknowledgements). Users add the user install from the app profile or the *Add Apps* picker in a DM.
 3. Environment variables:
 
    ```sh
@@ -210,7 +211,7 @@ ytp-machine user create bot --role creator
    YTP_BOT_DEFAULT_ROLE=creator
    ```
 
-Commands register globally on startup: `/ytp say`, `/ytp mv`, `/ytp mv-info`, `/ytp voices`, `/ytp voice`, `/ytp queue`, `/ytp help`. `/ytp mv` uses an attached `.mid` (up to 2 MB) or the most recent MIDI posted in the channel. Uploads target 10 MB, or 25/50 MB depending on server boost level.
+Commands register globally on startup: `/ytp say`, `/ytp mv`, `/ytp mv-info`, `/ytp voices`, `/ytp voice`, `/ytp queue`, `/ytp help`. `/ytp` works in servers the bot is installed into and in a DM with the bot (shared server); with a user install (default on, `YTP_DISCORD_USER_INSTALL=0` or the Admin -> Bots *slash in DMs & group DMs* toggle to turn off) it also works in group DMs and in any server the invoking user installed the app into themselves. If the portal app has not enabled User Install, startup logs a warning and re-registers guild + bot-DM only, so servers keep working. The allow-lists above gate DMs too: a guilds-only list blocks DMs unless the user ID is also in `YTP_DISCORD_USERS` (any match permits). In a DM/group DM the user's Discord roles are taken from the guilds they share with the bot (cache only; otherwise the default role). `/ytp mv` uses an attached `.mid` (up to 2 MB) or the most recent MIDI posted in the channel. Uploads target 10 MB (DMs and group DMs included), or 25/50 MB depending on server boost level.
 
 #### Matrix
 

@@ -34,6 +34,11 @@
 //! YTP_DISCORD_MESSAGE_CONTENT  ask for the Message Content intent, so MIDI
 //!                         files posted in a channel are remembered for
 //!                         /ytp mv (implied by the prefix commands)
+//! YTP_DISCORD_USER_INSTALL  register /ytp for user installs as well (default
+//!                         on): usable in bot DMs, group DMs, and any server
+//!                         the invoking user installed the app into. Needs
+//!                         "User Install" enabled for the app in the Discord
+//!                         developer portal.
 //! ```
 
 use std::collections::{HashMap, HashSet};
@@ -64,7 +69,7 @@ pub struct MatrixSettings {
     pub session_file: Option<std::path::PathBuf>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscordSettings {
     pub token: String,
     pub prefix: String,
@@ -74,10 +79,33 @@ pub struct DiscordSettings {
     /// It is a privileged intent: it must be switched on in the developer
     /// portal first or the gateway refuses the connection.
     pub message_content: bool,
+    /// Register `/ytp` for user installs as well as guild installs, so it can
+    /// be used in bot DMs, group DMs, and any server the invoker installed
+    /// the app into themselves. Needs "User Install" enabled under
+    /// Installation Contexts in the developer portal; registration falls
+    /// back to guild installs plus bot DMs when the portal rejects it.
+    pub user_install: bool,
     pub guilds: HashSet<String>,
     pub channels: HashSet<String>,
     pub users: HashSet<String>,
     pub roles: HashMap<String, String>,
+}
+
+impl Default for DiscordSettings {
+    fn default() -> Self {
+        Self {
+            token: String::new(),
+            prefix: String::new(),
+            prefix_commands: false,
+            message_content: false,
+            // Unset means on, matching `YTP_DISCORD_USER_INSTALL`.
+            user_install: true,
+            guilds: HashSet::new(),
+            channels: HashSet::new(),
+            users: HashSet::new(),
+            roles: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -211,6 +239,9 @@ impl Settings {
                 prefix_commands,
                 message_content: prefix_commands
                     || env("YTP_DISCORD_MESSAGE_CONTENT").is_some_and(|v| truthy(&v)),
+                user_install: env("YTP_DISCORD_USER_INSTALL")
+                    .map(|v| truthy(&v))
+                    .unwrap_or(true),
                 guilds: csv("YTP_DISCORD_GUILDS"),
                 channels: csv("YTP_DISCORD_CHANNELS"),
                 users: csv("YTP_DISCORD_USERS"),
@@ -351,6 +382,7 @@ impl Settings {
                 lines.push(format!("discord prefix {}", d.prefix));
                 lines.push(format!("prefix cmds    {}", d.prefix_commands));
                 lines.push(format!("message intent {}", d.message_content));
+                lines.push(format!("user install     {}", d.user_install));
                 lines.push(format!("guilds         {}", sorted_csv(&d.guilds, "any")));
                 lines.push(format!("channels       {}", sorted_csv(&d.channels, "any")));
                 lines.push(format!("discord users  {}", sorted_csv(&d.users, "anyone")));
@@ -417,6 +449,27 @@ mod tests {
         s.public_url = "not-a-url".into();
         let report = s.check_config();
         assert!(report.iter().any(|l| l.starts_with("problem") && l.contains("YTP_PUBLIC_URL")));
+    }
+
+    #[test]
+    fn discord_user_install_defaults_on_and_env_overrides() {
+        for v in ["YTP_DISCORD_TOKEN", "YTP_DISCORD_USER_INSTALL"] {
+            std::env::remove_var(v);
+        }
+        assert!(DiscordSettings::default().user_install);
+
+        std::env::set_var("YTP_DISCORD_TOKEN", "tok");
+        assert!(Settings::from_env().discord.unwrap().user_install);
+
+        std::env::set_var("YTP_DISCORD_USER_INSTALL", "0");
+        assert!(!Settings::from_env().discord.unwrap().user_install);
+
+        std::env::set_var("YTP_DISCORD_USER_INSTALL", "1");
+        assert!(Settings::from_env().discord.unwrap().user_install);
+
+        for v in ["YTP_DISCORD_TOKEN", "YTP_DISCORD_USER_INSTALL"] {
+            std::env::remove_var(v);
+        }
     }
 
     #[test]

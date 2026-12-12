@@ -375,6 +375,7 @@ export interface DiscordBotConfig {
   prefix: string;
   prefix_commands: boolean;
   message_content: boolean;
+  user_install: boolean;
   guilds: number[];
   channels: number[];
   users: number[];

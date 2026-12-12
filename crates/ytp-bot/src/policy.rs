@@ -177,4 +177,28 @@ mod tests {
         assert_eq!(a.roles_for(&["99".into()], "guest"), vec!["guest"]);
         assert!(a.roles_for(&["99".into()], "").is_empty());
     }
+
+    #[test]
+    fn discord_dms_follow_the_same_allow_lists() {
+        // `guild: None` is a bot DM, a group DM, or a guild the bot was not
+        // installed into itself (user install). The same lists gate them:
+        // a guilds-only list does not open DMs, a listed user may DM, and a
+        // listed DM/group-DM channel id works like any other channel.
+        let mut a = DiscordAccess::default();
+        assert!(a.allowed("1", None, "5"));
+
+        a.guilds = set(&["9"]);
+        assert!(!a.allowed("1", None, "5"));
+        assert!(a.allowed("1", Some("9"), "7"));
+
+        a.users = set(&["1"]);
+        assert!(a.allowed("1", None, "5"));
+        assert!(!a.allowed("2", None, "5"));
+
+        a.guilds.clear();
+        a.users.clear();
+        a.channels = set(&["5"]);
+        assert!(a.allowed("2", None, "5"));
+        assert!(!a.allowed("2", None, "6"));
+    }
 }

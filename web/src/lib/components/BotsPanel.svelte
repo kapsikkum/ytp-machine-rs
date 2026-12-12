@@ -45,6 +45,7 @@
   let dcPrefix = $state('!');
   let dcPrefixCommands = $state(false);
   let dcMessageContent = $state(false);
+  let dcUserInstall = $state(true);
   let dcGuilds = $state('');
   let dcChannels = $state('');
   let dcUsers = $state('');
@@ -93,6 +94,7 @@
     dcPrefix = cfg.discord.prefix ?? '!';
     dcPrefixCommands = cfg.discord.prefix_commands;
     dcMessageContent = cfg.discord.message_content;
+    dcUserInstall = cfg.discord.user_install ?? true;
     dcGuilds = joinList(cfg.discord.guilds);
     dcChannels = joinList(cfg.discord.channels);
     dcUsers = joinList(cfg.discord.users);
@@ -145,6 +147,7 @@
         prefix: dcPrefix.trim(),
         prefix_commands: dcPrefixCommands,
         message_content: dcMessageContent,
+        user_install: dcUserInstall,
         guilds: splitNumbers(dcGuilds),
         channels: splitNumbers(dcChannels),
         users: splitNumbers(dcUsers),
@@ -519,6 +522,10 @@
             <label class="chk">
               <input type="checkbox" bind:checked={dcMessageContent} onchange={markDirty} />
               <span>message content intent</span>
+            </label>
+            <label class="chk">
+              <input type="checkbox" bind:checked={dcUserInstall} onchange={markDirty} />
+              <span>slash in DMs &amp; group DMs (user install)</span>
             </label>
           </div>
 

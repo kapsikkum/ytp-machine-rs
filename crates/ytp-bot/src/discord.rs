@@ -11,6 +11,13 @@
 //! remembering MIDI files posted in a channel for a later `/ytp mv` with no
 //! attachment, need the Message Content intent
 //! ([`DiscordSettings::message_content`](crate::settings::DiscordSettings)).
+//!
+//! `/ytp` is registered globally for guilds and bot DMs. With a user install
+//! (the default, [`DiscordSettings::user_install`](crate::settings::DiscordSettings))
+//! it is also usable in group DMs and in servers the invoker installed the
+//! app into themselves; that needs "User Install" enabled for the app in the
+//! developer portal, and registration falls back to guild + bot-DM when the
+//! portal rejects it. No `!ytp` prefix is needed anywhere slash commands work.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,6 +63,79 @@ fn preset_for(tier: Option<serenity::PremiumTier>) -> &'static str {
 
 fn guild_tier(cache: &serenity::Cache, guild: Option<serenity::GuildId>) -> Option<serenity::PremiumTier> {
     guild.and_then(|id| cache.guild(id).map(|g| g.premium_tier))
+}
+
+/// The installation/interaction contexts registered for `/ytp`.
+///
+/// `user_install` adds the user installation context and the private-channel
+/// interaction context (group DMs, and guilds/channels where the bot user is
+/// not a member but the invoker installed the app to themselves). Without it
+/// the command still works in guilds the bot is installed into and in DMs
+/// with the bot (which need a shared guild).
+fn apply_slash_contexts(
+    commands: Vec<serenity::CreateCommand>,
+    user_install: bool,
+) -> Vec<serenity::CreateCommand> {
+    let (integration_types, contexts) = if user_install {
+        (
+            vec![
+                serenity::InstallationContext::Guild,
+                serenity::InstallationContext::User,
+            ],
+            vec![
+                serenity::InteractionContext::Guild,
+                serenity::InteractionContext::BotDm,
+                serenity::InteractionContext::PrivateChannel,
+            ],
+        )
+    } else {
+        (
+            vec![serenity::InstallationContext::Guild],
+            vec![
+                serenity::InteractionContext::Guild,
+                serenity::InteractionContext::BotDm,
+            ],
+        )
+    };
+    commands
+        .into_iter()
+        .map(|c| {
+            c.integration_types(integration_types.clone())
+                .contexts(contexts.clone())
+        })
+        .collect()
+}
+
+/// Register `/ytp` globally, falling back to guild installs + bot DMs when
+/// Discord rejects the user-install contexts (the app has not enabled
+/// "User Install" in the developer portal yet). The fallback keeps server
+/// and bot-DM slash commands working instead of failing the whole bot.
+async fn register_slash_commands(
+    ctx: &serenity::Context,
+    commands: &[poise::Command<Data, Error>],
+    user_install: bool,
+) -> Result<(), Error> {
+    let builders = poise::builtins::create_application_commands(commands);
+    match serenity::Command::set_global_commands(
+        &ctx.http,
+        apply_slash_contexts(builders.clone(), user_install),
+    )
+    .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) if user_install => {
+            tracing::warn!(
+                error = %e,
+                "discord rejected /ytp for user installs; retrying with guild installs + bot DMs only \
+                 (enable User Install under Installation Contexts in the developer portal and restart \
+                 to also get group DMs and servers users install the app into themselves)"
+            );
+            serenity::Command::set_global_commands(&ctx.http, apply_slash_contexts(builders, false))
+                .await?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Split on line breaks (or, failing that, anywhere) into Discord-sized pieces.
@@ -394,13 +474,52 @@ off to use the last one posted here
 **/ytp mv-info** — what the song is and which word each part would use
 **/ytp voices** — the voices available
 **/ytp voice** `name` — switch voice (needs the permission)
-**/ytp queue** — how many videos are waiting";
+**/ytp queue** — how many videos are waiting
+Works in servers and in DMs (with a user install: group DMs and any server you installed the app into yourself) — no `!ytp` prefix needed";
 
 async fn author_roles(ctx: Context<'_>) -> Vec<String> {
-    ctx.author_member()
-        .await
-        .map(|m| m.roles.iter().map(ToString::to_string).collect())
-        .unwrap_or_default()
+    if let Some(m) = ctx.author_member().await {
+        return m.roles.iter().map(ToString::to_string).collect();
+    }
+    // DM, group DM, or a guild the bot is not a member of (user install):
+    // there is no member object for this interaction, so fall back to the
+    // roles `user` holds in guilds the bot shares with them, from cache.
+    cached_member_role_ids(&ctx.serenity_context().cache, ctx.author().id)
+}
+
+/// Role ids `user` holds across every guild in the cache, unioned.
+///
+/// Best effort by design: cache only, no extra requests and no privileged
+/// intent. Empty when the user is in no cached guild, which the core maps
+/// to the default role, exactly as a role-less guild member is treated.
+fn cached_member_role_ids(cache: &serenity::Cache, user: serenity::UserId) -> Vec<String> {
+    let mut per_guild = Vec::new();
+    for guild_id in cache.guilds() {
+        if let Some(guild) = cache.guild(guild_id) {
+            if let Some(member) = guild.members.get(&user) {
+                per_guild.push(
+                    member
+                        .roles
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<String>>(),
+                );
+            }
+        }
+    }
+    union_role_ids(&per_guild)
+}
+
+fn union_role_ids(groups: &[Vec<String>]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for group in groups {
+        for id in group {
+            if !out.contains(id) {
+                out.push(id.clone());
+            }
+        }
+    }
+    out
 }
 
 fn allowed(ctx: Context<'_>) -> bool {
@@ -629,11 +748,10 @@ async fn on_message(
             .and_then(|r| r.message_id)
             .map(|id| id.to_string()),
         midi,
-        role_ids: msg
-            .member
-            .as_ref()
-            .map(|m| m.roles.iter().map(ToString::to_string).collect())
-            .unwrap_or_default(),
+        role_ids: match &msg.member {
+            Some(m) => m.roles.iter().map(ToString::to_string).collect(),
+            None => cached_member_role_ids(&ctx.cache, msg.author.id),
+        },
         guild: msg.guild_id.map(|g| g.to_string()),
     };
     let core = data.core.clone();
@@ -749,7 +867,12 @@ impl DiscordBot {
             .setup(move |ctx, ready, framework| {
                 Box::pin(async move {
                     tracing::info!(user = %ready.user.name, "discord bot logged in");
-                    poise::builtins::register_globally(ctx, &framework.options().commands).await?;
+                    register_slash_commands(
+                        ctx,
+                        &framework.options().commands,
+                        data.settings.user_install,
+                    )
+                    .await?;
                     Ok(data)
                 })
             })
@@ -792,6 +915,33 @@ mod tests {
         assert!(!is_discord_cdn("https://cdn.discordapp.com@evil.example/a.mid"));
         assert!(!is_discord_cdn("https://cdn.discordapp.com.evil.example/a.mid"));
         assert!(!is_discord_cdn("https://127.0.0.1:8765/api/jobs"));
+    }
+
+    #[test]
+    fn slash_contexts_cover_guilds_dms_and_user_installs() {
+        let cmd = || vec![serenity::CreateCommand::new("ytp").description("Make videos")];
+
+        // GUILD_INSTALL=0, USER_INSTALL=1; GUILD=0, BOT_DM=1, PRIVATE_CHANNEL=2.
+        let v = serde_json::to_value(&apply_slash_contexts(cmd(), true)[0]).unwrap();
+        assert_eq!(v["integration_types"], serde_json::json!([0, 1]));
+        assert_eq!(v["contexts"], serde_json::json!([0, 1, 2]));
+
+        let v = serde_json::to_value(&apply_slash_contexts(cmd(), false)[0]).unwrap();
+        assert_eq!(v["integration_types"], serde_json::json!([0]));
+        assert_eq!(v["contexts"], serde_json::json!([0, 1]));
+    }
+
+    #[test]
+    fn cached_role_ids_union_dedups_across_guilds() {
+        assert_eq!(
+            union_role_ids(&[
+                vec!["1".to_string(), "2".to_string()],
+                vec!["2".to_string(), "3".to_string()],
+            ]),
+            vec!["1", "2", "3"]
+        );
+        assert!(union_role_ids(&[]).is_empty());
+        assert!(union_role_ids(&[Vec::new()]).is_empty());
     }
 
     #[test]
