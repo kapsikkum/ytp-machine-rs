@@ -121,7 +121,7 @@ pub const HELP: &str = "\
 {p} mv balance=off     — leave the parts at their table levels instead of measuring
                          each one and moving it to where its job wants it
 {p} voices             — the voices available
-{p} voice <name>       — switch voice (admins only)
+{p} voice <name>       — switch your voice (only affects you)
 {p} queue              — how many videos are waiting
 Reply to a MIDI file with {p} mv to use that one instead of the latest.";
 

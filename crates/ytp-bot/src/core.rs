@@ -93,7 +93,10 @@ pub struct BotCore {
     last_request: Mutex<HashMap<String, Instant>>,
     midi: Mutex<MidiMemory>,
     busy: Mutex<HashSet<String>>,
-    voice: Mutex<Option<String>>,
+    /// Per-user voice overrides (`"Platform:user_id" -> voice name`). Users
+    /// without one use the server's active voice. In memory only, reset on
+    /// restart. Switching your own voice needs no special permission.
+    voice: Mutex<HashMap<String, String>>,
 }
 
 impl BotCore {
@@ -114,7 +117,7 @@ impl BotCore {
             last_request: Mutex::new(HashMap::new()),
             midi: Mutex::new(MidiMemory::default()),
             busy: Mutex::new(HashSet::new()),
-            voice: Mutex::new(None),
+            voice: Mutex::new(HashMap::new()),
         }
     }
 
@@ -142,20 +145,29 @@ impl BotCore {
             .collect())
     }
 
-    async fn current_voice(&self) -> Option<String> {
-        if let Some(v) = self.voice.lock().unwrap().clone() {
+    fn user_key(event: &ChatEvent) -> String {
+        format!("{:?}:{}", event.platform, event.user_id)
+    }
+
+    /// The voice this user speaks with: their own override if they switched,
+    /// else the server's active voice (or the first installed). The same
+    /// choice follows them across rooms, channels and DMs on this platform.
+    async fn voice_for(&self, event: &ChatEvent) -> Option<String> {
+        if let Some(v) = self
+            .voice
+            .lock()
+            .unwrap()
+            .get(&Self::user_key(event))
+            .cloned()
+        {
             return Some(v);
         }
         let voices = self.backend.list_voices().await.ok()?;
-        let name = voices
+        voices
             .iter()
             .find(|v| v.active)
             .or_else(|| voices.first())
-            .map(|v| v.name.clone());
-        if let Some(n) = &name {
-            *self.voice.lock().unwrap() = Some(n.clone());
-        }
-        name
+            .map(|v| v.name.clone())
     }
 
     /// Handle one chat message. Errors that the person should see are sent as
@@ -215,15 +227,6 @@ impl BotCore {
                 return;
             }
             _ => {}
-        }
-
-        if cmd.name == CommandName::Voice
-            && event.platform == Platform::Matrix
-            && !self.policy.matrix_voice_admin(&event.user_id)
-        {
-            self.reply(transport, &event, "Only an admin can switch the voice.")
-                .await;
-            return;
         }
 
         let roles = match event.platform {
@@ -378,7 +381,7 @@ impl BotCore {
             CommandName::Mv => Some(vec![Permission::GenerateYtpmv, Permission::ExportRender]),
             CommandName::Info => Some(vec![Permission::GenerateYtpmv]),
             CommandName::Voices => Some(vec![Permission::CorpusRead]),
-            CommandName::Voice => Some(vec![Permission::CorpusEdit]),
+            // `voice` only changes the caller's own voice; no permission needed.
             _ => None,
         }
     }
@@ -435,7 +438,7 @@ impl BotCore {
             )
             .await
             .ok();
-        let voice = self.current_voice().await;
+        let voice = self.voice_for(event).await;
         let job = self
             .backend
             .start_ytp(&self.service, &cmd.text, cmd.subtitles, voice.as_deref())
@@ -485,7 +488,7 @@ impl BotCore {
             return Ok(());
         }
         let midi = self.midi_for(event, transport).await?;
-        let voice = self.current_voice().await;
+        let voice = self.voice_for(event).await;
         let song = self
             .backend
             .ytpmv_info(&self.service, &midi, voice.as_deref())
@@ -622,7 +625,7 @@ impl BotCore {
 
     async fn cmd_info(&self, event: &ChatEvent, transport: &dyn ChatTransport) -> BotResult<()> {
         let midi = self.midi_for(event, transport).await?;
-        let voice = self.current_voice().await;
+        let voice = self.voice_for(event).await;
         let song = self
             .backend
             .ytpmv_info(&self.service, &midi, voice.as_deref())
@@ -645,9 +648,7 @@ impl BotCore {
 
     async fn cmd_voices(&self, event: &ChatEvent, transport: &dyn ChatTransport) -> BotResult<()> {
         let voices = self.backend.list_voices().await?;
-        if let Some(active) = voices.iter().find(|v| v.active) {
-            *self.voice.lock().unwrap() = Some(active.name.clone());
-        }
+        let current = self.voice_for(event).await;
         let mut lines = vec!["Voices:".to_string()];
         if voices.is_empty() {
             lines.push("  (none installed)".into());
@@ -655,19 +656,20 @@ impl BotCore {
         for v in &voices {
             lines.push(format!(
                 "{} {} — {}",
-                if v.active { "▶" } else { " " },
+                if current.as_deref() == Some(v.name.as_str()) {
+                    "▶"
+                } else {
+                    " "
+                },
                 v.name,
                 v.words
                     .map(|w| format!("{w} words"))
                     .unwrap_or_else(|| "? words".into())
             ));
         }
-        let admins_only =
-            event.platform == Platform::Matrix && !self.policy.matrix.admins.is_empty();
         lines.push(format!(
-            "\n{} voice <name> to switch{}",
-            self.config.prefix,
-            if admins_only { " (admins only)" } else { "" }
+            "\n{} voice <name> to switch (your voice only)",
+            self.config.prefix
         ));
         self.reply(transport, event, &lines.join("\n")).await;
         Ok(())
@@ -680,13 +682,29 @@ impl BotCore {
         transport: &dyn ChatTransport,
     ) -> BotResult<()> {
         let name = cmd.text.trim();
-        let voice = self.backend.switch_voice(&self.service, name).await?;
-        *self.voice.lock().unwrap() = Some(voice.name.clone());
+        // Validate against what is installed, but do not switch the server's
+        // voice: the choice is this user's alone, and needs no permission.
+        let voices = self.backend.list_voices().await?;
+        let Some(voice) = voices.iter().find(|v| v.name == name) else {
+            return Err(BotError::user(format!(
+                "No voice called {name:?} is installed."
+            )));
+        };
+        {
+            let key = Self::user_key(event);
+            let mut overrides = self.voice.lock().unwrap();
+            if overrides.len() >= 512 && !overrides.contains_key(&key) {
+                // Bound growth from many users; dropped choices fall back to
+                // the server's active voice.
+                overrides.clear();
+            }
+            overrides.insert(key, voice.name.clone());
+        }
         self.reply(
             transport,
             event,
             &format!(
-                "Now speaking as {}{}.",
+                "Now speaking as {}{} (your voice only).",
                 voice.name,
                 voice
                     .words

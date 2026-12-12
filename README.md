@@ -188,7 +188,7 @@ ytp-machine corpus install my-voice.tar.zst
 
 `ytp-machine serve` runs Matrix and Discord bots in the same process whenever their credentials are set in the environment. Connection errors are logged, reported in `GET /api/admin/bots`, and retried with backoff without stopping the server. Full variable reference: [`docs/api.md#chat-bots`](docs/api.md#chat-bots).
 
-Both bots run jobs as a service account (`bot` by default; override with `YTP_BOT_USER`) and authorize callers via `YTP_BOT_DEFAULT_ROLE` (`guest` unless set; `guest` can run `say` and `voices`, while `mv` requires `generate.ytpmv` + `export.render` and `voice` requires `corpus.edit`):
+Both bots run jobs as a service account (`bot` by default; override with `YTP_BOT_USER`) and authorize callers via `YTP_BOT_DEFAULT_ROLE` (`guest` unless set; `guest` can run `say`, `voices` and `voice` — `voice` only changes your own voice, tracked per user; `mv` requires `generate.ytpmv` + `export.render`):
 
 ```sh
 ytp-machine user create bot --role creator

@@ -55,11 +55,18 @@ impl FakeBackend {
         Arc::new(Self {
             permissions: set,
             quota: quota(per_minute),
-            voices: Mutex::new(vec![Voice {
-                name: "dank-pods".into(),
-                words: Some(42),
-                active: true,
-            }]),
+            voices: Mutex::new(vec![
+                Voice {
+                    name: "dank-pods".into(),
+                    words: Some(42),
+                    active: true,
+                },
+                Voice {
+                    name: "other".into(),
+                    words: Some(7),
+                    active: false,
+                },
+            ]),
             ..Default::default()
         })
     }
@@ -369,10 +376,11 @@ async fn mv_remembers_a_midi_and_renders_the_asked_parts() {
 }
 
 #[tokio::test]
-async fn voice_switching_needs_corpus_edit() {
-    let backend = FakeBackend::new(&[Permission::CorpusRead], 60);
+async fn voice_switch_is_personal_and_needs_no_permission() {
+    // No corpus.read/edit at all: picking your own voice is self-service.
+    let backend = FakeBackend::new(&[], 60);
     let transport = FakeTransport::default();
-    core(backend, open_policy())
+    core(backend.clone(), open_policy())
         .handle(msg("!ytp voice other"), &transport)
         .await;
 
@@ -381,13 +389,13 @@ async fn voice_switching_needs_corpus_edit() {
         .lock()
         .unwrap()
         .iter()
-        .any(|m| m.contains("missing corpus.edit")));
-    assert!(transport.videos.lock().unwrap().is_empty());
+        .any(|m| m.contains("your voice only")));
+    assert!(backend.switched.lock().unwrap().is_none());
 }
 
 #[tokio::test]
-async fn matrix_admins_restrict_voice_switching_and_hint_in_voices() {
-    let backend = FakeBackend::new(&[Permission::CorpusRead, Permission::CorpusEdit], 60);
+async fn matrix_admins_list_does_not_gate_personal_voice() {
+    let backend = FakeBackend::new(&[Permission::CorpusRead], 60);
     let transport = FakeTransport::default();
     let mut policy = open_policy();
     policy.matrix = MatrixAccess {
@@ -396,6 +404,15 @@ async fn matrix_admins_restrict_voice_switching_and_hint_in_voices() {
     };
     let c = core(backend.clone(), policy);
 
+    // The admins list used to gate the shared switch; a personal voice is
+    // not gated by it, and the hint says so.
+    c.handle(msg("!ytp voices"), &transport).await;
+    let last = transport.sent.lock().unwrap().last().unwrap().clone();
+    assert!(last.contains("(your voice only)"), "{last}");
+    assert!(!last.contains("(admins only)"), "{last}");
+
+    c.handle(msg("!ytp voice other"), &transport).await;
+    assert!(backend.switched.lock().unwrap().is_none());
     c.handle(msg("!ytp voices"), &transport).await;
     assert!(transport
         .sent
@@ -403,22 +420,51 @@ async fn matrix_admins_restrict_voice_switching_and_hint_in_voices() {
         .unwrap()
         .last()
         .unwrap()
-        .contains("(admins only)"));
+        .contains("▶ other"));
+}
 
+#[tokio::test]
+async fn voice_choice_is_per_user() {
+    let backend = FakeBackend::new(&[Permission::GenerateYtp, Permission::CorpusRead], 60);
+    let transport = FakeTransport::default();
+    let c = core(backend.clone(), open_policy());
+
+    // Friend switches their own voice, then speaks in the shared room…
     c.handle(msg("!ytp voice other"), &transport).await;
+    c.handle(msg("!ytp say by friend"), &transport).await;
+
+    // …someone else in the same room still gets the server default…
+    let mut other_user = msg("!ytp say by someone else");
+    other_user.user_id = "@someone:example.org".into();
+    c.handle(other_user, &transport).await;
+
+    // …and friend's choice follows them into another room.
+    let mut elsewhere = msg("!ytp say by friend elsewhere");
+    elsewhere.room = "!elsewhere:example.org".into();
+    c.handle(elsewhere, &transport).await;
+
+    let ytp = backend.ytp.lock().unwrap();
+    assert_eq!(ytp.len(), 3);
+    assert_eq!(ytp[0].2.as_deref(), Some("other"), "switched user");
+    assert_eq!(ytp[1].2.as_deref(), Some("dank-pods"), "server default for others");
+    assert_eq!(ytp[2].2.as_deref(), Some("other"), "choice follows the user");
+    // Personal switches never touch the shared server voice.
+    assert!(backend.switched.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn voice_switch_rejects_uninstalled_voices() {
+    let backend = FakeBackend::new(&[], 60);
+    let transport = FakeTransport::default();
+    core(backend, open_policy())
+        .handle(msg("!ytp voice nope"), &transport)
+        .await;
     assert!(transport
         .sent
         .lock()
         .unwrap()
-        .last()
-        .unwrap()
-        .contains("Only an admin can switch the voice."));
-    assert!(backend.switched.lock().unwrap().is_none());
-
-    let mut admin_msg = msg("!ytp voice other");
-    admin_msg.user_id = "@boss:example.org".into();
-    c.handle(admin_msg, &transport).await;
-    assert_eq!(backend.switched.lock().unwrap().as_deref(), Some("other"));
+        .iter()
+        .any(|m| m.contains("No voice called \"nope\"")));
 }
 
 #[tokio::test]

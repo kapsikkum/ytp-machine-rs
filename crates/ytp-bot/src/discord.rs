@@ -508,7 +508,7 @@ off to use the last one posted here
   `max:` the longest the video may be, in seconds
 **/ytp mv-info** — what the song is and which word each part would use
 **/ytp voices** — the voices available
-**/ytp voice** `name` — switch voice (needs the permission)
+**/ytp voice** `name` — switch your voice (only affects you)
 **/ytp queue** — how many videos are waiting
 Works in servers and in DMs (with a user install: group DMs and any server you installed the app into yourself) — no `!ytp` prefix needed";
 

@@ -369,7 +369,9 @@ shared with the bot, else the default role.
 Results are encoded with the `matrix` preset, or `discord-10mb` / `discord-25mb` / `discord-50mb`
 by the guild's boost tier (DMs and group DMs get `discord-10mb`). Permissions needed by the chat user's mapped role: `say` generate.ytp;
 `mv` generate.ytpmv + export.render; `mv info` generate.ytpmv; `voices` corpus.read; `voice`
-corpus.edit (the bots share one voice, in memory, reset on restart).
+needs no permission. Each user keeps their own voice choice (`voice <name>` switches only
+you, in memory, reset on restart, and follows you across rooms/channels/DMs); users that
+never switched use the server's active voice.
 
 ## Binary
 
