@@ -18,6 +18,12 @@
 //! app into themselves; that needs "User Install" enabled for the app in the
 //! developer portal, and registration falls back to guild + bot-DM when the
 //! portal rejects it. No `!ytp` prefix is needed anywhere slash commands work.
+//!
+//! The same command is also registered per-guild (on startup and whenever
+//! the bot joins a guild): guild commands update instantly, while a changed
+//! global command can take up to an hour to reach every Discord client, so
+//! without this a server may show no `/ytp` long after the global record is
+//! correct. DMs and user-installed surfaces rely on the global record.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -136,6 +142,34 @@ async fn register_slash_commands(
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// Builders for the per-guild copy of `/ytp`.
+///
+/// Guild commands do not support `integration_types`/`contexts` (those are
+/// global-only), so unlike the global registration these are sent bare.
+fn guild_slash_builders(
+    commands: &[poise::Command<Data, Error>],
+) -> Vec<serenity::CreateCommand> {
+    poise::builtins::create_application_commands(commands)
+}
+
+/// Register `/ytp` in one guild in the background, logging the outcome.
+/// Failures are not fatal: the global command still covers the guild once
+/// Discord propagates it.
+fn spawn_guild_registration(http: Arc<serenity::Http>, guild_id: serenity::GuildId) {
+    tokio::spawn(async move {
+        let commands = vec![ytp()];
+        match guild_id
+            .set_commands(http.as_ref(), guild_slash_builders(&commands))
+            .await
+        {
+            Ok(_) => tracing::info!(guild = %guild_id, "registered /ytp guild commands"),
+            Err(e) => {
+                tracing::warn!(error = %e, guild = %guild_id, "could not register /ytp guild commands")
+            }
+        }
+    });
 }
 
 /// Split on line breaks (or, failing that, anywhere) into Discord-sized pieces.
@@ -774,6 +808,12 @@ fn on_event<'a>(
             serenity::FullEvent::Ready { .. } | serenity::FullEvent::Resume { .. } => {
                 data.status.connected();
             }
+            serenity::FullEvent::GuildCreate { guild, .. } => {
+                spawn_guild_registration(
+                    framework.serenity_context.http.clone(),
+                    guild.id,
+                );
+            }
             serenity::FullEvent::ShardStageUpdate { event } => match event.new {
                 serenity::ConnectionStage::Connected => data.status.connected(),
                 serenity::ConnectionStage::Disconnected => data.status.failed("disconnected"),
@@ -873,6 +913,12 @@ impl DiscordBot {
                         data.settings.user_install,
                     )
                     .await?;
+                    // Guild copies appear immediately; the global record can
+                    // take up to an hour to reach every client. GuildCreate
+                    // events cover guilds not yet cached here.
+                    for guild_id in ctx.cache.guilds() {
+                        spawn_guild_registration(ctx.http.clone(), guild_id);
+                    }
                     Ok(data)
                 })
             })
@@ -929,6 +975,15 @@ mod tests {
         let v = serde_json::to_value(&apply_slash_contexts(cmd(), false)[0]).unwrap();
         assert_eq!(v["integration_types"], serde_json::json!([0]));
         assert_eq!(v["contexts"], serde_json::json!([0, 1]));
+    }
+
+    #[test]
+    fn guild_slash_builders_omit_global_only_contexts() {
+        let v = serde_json::to_value(&guild_slash_builders(&[ytp()])[0]).unwrap();
+        assert_eq!(v["name"], "ytp");
+        // Guild commands reject the global-only fields.
+        assert!(v.get("integration_types").is_none());
+        assert!(v.get("contexts").is_none());
     }
 
     #[test]
