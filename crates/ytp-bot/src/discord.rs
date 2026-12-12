@@ -158,6 +158,7 @@ fn guild_slash_builders(
 /// Failures are not fatal: the global command still covers the guild once
 /// Discord propagates it.
 fn spawn_guild_registration(http: Arc<serenity::Http>, guild_id: serenity::GuildId) {
+    tracing::debug!(guild = %guild_id, "queueing /ytp guild registration");
     tokio::spawn(async move {
         let commands = vec![ytp()];
         match guild_id
@@ -805,7 +806,26 @@ fn on_event<'a>(
             serenity::FullEvent::Message { new_message } => {
                 on_message(framework.serenity_context, data, new_message).await?;
             }
-            serenity::FullEvent::Ready { .. } | serenity::FullEvent::Resume { .. } => {
+            serenity::FullEvent::Ready { .. } => {
+                data.status.connected();
+                // At Ready the guilds are still streaming in (and startup
+                // GuildCreate events can race framework setup), so sweep a
+                // few seconds later over whatever the cache then holds.
+                let http = framework.serenity_context.http.clone();
+                let cache = framework.serenity_context.cache.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    let guilds = cache.guilds();
+                    tracing::info!(
+                        guilds = guilds.len(),
+                        "registering /ytp in guilds after startup"
+                    );
+                    for guild_id in guilds {
+                        spawn_guild_registration(http.clone(), guild_id);
+                    }
+                });
+            }
+            serenity::FullEvent::Resume { .. } => {
                 data.status.connected();
             }
             serenity::FullEvent::GuildCreate { guild, .. } => {
@@ -914,11 +934,9 @@ impl DiscordBot {
                     )
                     .await?;
                     // Guild copies appear immediately; the global record can
-                    // take up to an hour to reach every client. GuildCreate
-                    // events cover guilds not yet cached here.
-                    for guild_id in ctx.cache.guilds() {
-                        spawn_guild_registration(ctx.http.clone(), guild_id);
-                    }
+                    // take up to an hour to reach every client. The Ready
+                    // sweep in `on_event` registers them once the cache has
+                    // the startup guilds (not yet true at setup time).
                     Ok(data)
                 })
             })

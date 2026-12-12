@@ -6426,7 +6426,7 @@ dependencies = [
 
 [[package]]
 name = "ytp-auth"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -6444,7 +6444,7 @@ dependencies = [
 
 [[package]]
 name = "ytp-bot"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "matrix-sdk",
@@ -6463,7 +6463,7 @@ dependencies = [
 
 [[package]]
 name = "ytp-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "serde",
@@ -6474,7 +6474,7 @@ dependencies = [
 
 [[package]]
 name = "ytp-corpus"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "rand 0.8.8",
  "serde",
@@ -6491,7 +6491,7 @@ dependencies = [
 
 [[package]]
 name = "ytp-encode"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -6503,7 +6503,7 @@ dependencies = [
 
 [[package]]
 name = "ytp-media"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde_json",
  "sha2 0.10.9",
@@ -6517,7 +6517,7 @@ dependencies = [
 
 [[package]]
 name = "ytp-music"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "realfft",
  "serde_json",
@@ -6525,7 +6525,7 @@ dependencies = [
 
 [[package]]
 name = "ytp-render"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde_json",
  "sha2 0.10.9",
@@ -6541,7 +6541,7 @@ dependencies = [
 
 [[package]]
 name = "ytp-server"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6582,7 +6582,7 @@ dependencies = [
 
 [[package]]
 name = "ytp-splice"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "indexmap",
  "serde_json",
@@ -6595,7 +6595,7 @@ dependencies = [
 
 [[package]]
 name = "ytp-synth"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -6614,7 +6614,7 @@ dependencies = [
 
 [[package]]
 name = "ytp-text"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "regex",
  "serde_json",
@@ -6622,7 +6622,7 @@ dependencies = [
 
 [[package]]
 name = "ytp-ytpmv"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde_json",
  "sha2 0.10.9",
