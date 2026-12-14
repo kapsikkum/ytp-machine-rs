@@ -177,6 +177,9 @@ impl FfmpegRenderer {
         out: &Path,
         final_tail: bool,
         quick: Option<&Quick>,
+        // Intermediate parts are joined later: keep their audio as PCM so
+        // per-file AAC priming/padding cannot accumulate at the joins.
+        pcm_audio: bool,
         progress: ProgressFn,
         stage: (&str, usize, usize),
     ) -> Result<(), RenderError> {
@@ -221,8 +224,14 @@ impl FfmpegRenderer {
             }
             // Always 4:2:0: colour effects hand the encoder RGB, x264 then
             // writes 4:4:4, and Firefox calls that file corrupt.
+            a.extend(["-pix_fmt", "yuv420p"].map(String::from));
+            if pcm_audio {
+                a.extend(["-c:a", "pcm_s16le"].map(String::from));
+            } else {
+                a.extend(["-c:a", "aac"].map(String::from));
+            }
             a.extend(
-                ["-pix_fmt", "yuv420p", "-c:a", "aac", "-ar", "44100", "-ac", "2", "-shortest", "-movflags", "+faststart"]
+                ["-ar", "44100", "-ac", "2", "-shortest", "-movflags", "+faststart"]
                     .map(String::from),
             );
             a.push(out.display().to_string());
@@ -267,7 +276,7 @@ impl FfmpegRenderer {
             )));
         }
         self.tools.version().map_err(RenderError::Unavailable)?;
-        self.encode_chunk(segments, options, captions, audio, out, true, Some(quick), progress, ("encoding", 0, 1))
+        self.encode_chunk(segments, options, captions, audio, out, true, Some(quick), false, progress, ("encoding", 0, 1))
     }
 
     fn build_video(&self, job: &RenderJob, progress: ProgressFn) -> Result<(), RenderError> {
@@ -302,6 +311,7 @@ impl FfmpegRenderer {
                 &master,
                 true,
                 None,
+                false,
                 progress,
                 ("encoding", 0, 1),
             )?;
@@ -309,8 +319,10 @@ impl FfmpegRenderer {
             return self.finish_output(job, &master, progress);
         }
 
+        // `.mov` because the parts carry PCM audio (see `encode_chunk`):
+        // sample-exact durations, no per-file AAC priming to accumulate.
         let parts: Vec<PathBuf> = (0..chunks.len())
-            .map(|ci| PathBuf::from(format!("{}.part{ci}.mp4", master.display())))
+            .map(|ci| PathBuf::from(format!("{}.part{ci}.mov", master.display())))
             .collect();
         let list = PathBuf::from(format!("{}.concat.txt", master.display()));
         let options = job.options;
@@ -359,6 +371,7 @@ impl FfmpegRenderer {
                                 &parts[ci],
                                 ci == chunks.len() - 1,
                                 None,
+                                true,
                                 &keep,
                                 ("encoding", ci, chunks.len()),
                             );
@@ -401,7 +414,10 @@ impl FfmpegRenderer {
                 .map_err(|e| RenderError::Failed(format!("cannot write the part list: {e}")))?;
             // The picture is encoded again rather than copied: each part starts
             // a frame's fraction late and a stream copy carried that into the
-            // join. A constant frame rate rebuilds the timing.
+            // join. A constant frame rate rebuilds the timing. Audio is
+            // encoded (once, here) rather than copied for the same reason:
+            // the parts are PCM, so there is no per-part AAC priming or
+            // padding left to accumulate into drift (~30 ms per chunk).
             let mut a: Vec<String> = ["-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i"]
                 .iter()
                 .map(|s| s.to_string())
@@ -412,7 +428,10 @@ impl FfmpegRenderer {
                 ["-pix_fmt", "yuv420p", "-fps_mode", "cfr", "-r"].map(String::from),
             );
             a.push(FPS.to_string());
-            a.extend(["-c:a", "copy", "-movflags", "+faststart"].map(String::from));
+            a.extend(
+                ["-c:a", "aac", "-b:a", "192k", "-ar", "44100", "-ac", "2", "-movflags", "+faststart"]
+                    .map(String::from),
+            );
             a.push(master.display().to_string());
             self.run_ffmpeg(&a, progress, ("joining", chunks.len(), chunks.len()))
         })();

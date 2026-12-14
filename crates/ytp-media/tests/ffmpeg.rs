@@ -146,6 +146,55 @@ fn long_sentences_are_encoded_in_chunks_and_joined() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+fn decoded_audio_secs(path: &Path) -> f64 {
+    let out = Command::new(ffmpeg())
+        .args(["-v", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:a", "-f", "s16le", "-"])
+        .output()
+        .unwrap();
+    // Stereo s16le: 4 bytes per sample frame at 44.1 kHz.
+    (out.stdout.len() / 4) as f64 / 44100.0
+}
+
+fn video_frames(path: &Path) -> usize {
+    let out = Command::new(ffmpeg().to_string_lossy().replace("ffmpeg", "ffprobe"))
+        .args(["-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap_or(0)
+}
+
+/// A render over a minute encodes in ~10 chunks. Their audios must not
+/// accumulate per-chunk AAC priming (~30 ms a join) into audible drift:
+/// decoded audio length and video frame count both track the plan.
+#[test]
+fn long_chunked_renders_stay_in_sync() {
+    let Some(r) = renderer() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let src = make_source(dir.path(), "native.mp4", "480x270");
+    let segs: Vec<Segment> = (0..200)
+        .map(|k| seg(&src, "w", 0.5 + 0.2 * (k % 40) as f64, 0.6 + 0.2 * (k % 40) as f64, k))
+        .collect();
+    let audio = AudioCache::new(r.audio());
+    let planned = total_duration(&segs, &GenerationOptions::default(), &audio);
+    assert!(planned > 60.0, "planned {planned}");
+    let out = dir.path().join("long.mp4");
+    render(&r, &segs, &GenerationOptions::default(), false, &out);
+
+    let heard = decoded_audio_secs(&out);
+    assert!(
+        (heard - planned).abs() < 0.12,
+        "audio drifted: decoded {heard}s vs planned {planned}s"
+    );
+    let shown = video_frames(&out) as f64 / 25.0;
+    assert!(
+        (shown - planned).abs() < 0.05,
+        "video drifted: {shown}s vs planned {planned}s"
+    );
+}
+
 #[test]
 fn cancelling_stops_the_encode_and_leaves_nothing() {
     let Some(r) = renderer() else { return };
