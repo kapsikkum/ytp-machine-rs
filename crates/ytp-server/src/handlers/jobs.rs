@@ -188,8 +188,8 @@ async fn validate_webhook_url(raw: &str) -> Result<ValidatedWebhook, Error> {
     } else {
         return Err(Error::invalid("webhook_url must start with http:// or https://"));
     };
-    if rest.contains(['\r', '\n', ' ', '\t']) {
-        return Err(Error::invalid("webhook_url contains whitespace"));
+    if rest.contains(['\\', '\r', '\n', ' ', '\t']) || rest.chars().any(char::is_control) {
+        return Err(Error::invalid("webhook_url contains invalid characters"));
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.is_empty() || authority.contains('@') {
@@ -216,14 +216,21 @@ async fn validate_webhook_url(raw: &str) -> Result<ValidatedWebhook, Error> {
     } else {
         (authority.to_string(), default_port)
     };
-    if host.is_empty() || host.eq_ignore_ascii_case("localhost") || host.ends_with(".local") {
-        return Err(Error::invalid("webhook_url host is not allowed"));
+    if port == 0 {
+        return Err(Error::invalid("webhook_url has an invalid port"));
+    }
+    let host_norm = host.trim_end_matches('.');
+    if host_norm.is_empty()
+        || host_norm.eq_ignore_ascii_case("localhost")
+        || host_norm.to_ascii_lowercase().ends_with(".local")
+    {
+        return Err(Error::invalid("webhook URL host is not allowed"));
     }
 
     // If literal IP, check directly; otherwise resolve DNS and verify every address.
     if let Ok(ip) = host.parse::<IpAddr>() {
         if is_blocked_ip(ip) {
-            return Err(Error::invalid("webhook_url resolves to a blocked IP address"));
+            return Err(Error::invalid("webhook URL host is not allowed"));
         }
         return Ok(ValidatedWebhook {
             url: url.to_string(),
@@ -235,14 +242,14 @@ async fn validate_webhook_url(raw: &str) -> Result<ValidatedWebhook, Error> {
 
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
         .await
-        .map_err(|_| Error::invalid("webhook_url host could not be resolved"))?
+        .map_err(|_| Error::invalid("webhook URL host is not allowed"))?
         .collect();
     if addrs.is_empty() {
-        return Err(Error::invalid("webhook_url host resolved to no addresses"));
+        return Err(Error::invalid("webhook URL host is not allowed"));
     }
     for addr in &addrs {
         if is_blocked_ip(addr.ip()) {
-            return Err(Error::invalid("webhook_url resolves to a blocked IP address"));
+            return Err(Error::invalid("webhook URL host is not allowed"));
         }
     }
     Ok(ValidatedWebhook {

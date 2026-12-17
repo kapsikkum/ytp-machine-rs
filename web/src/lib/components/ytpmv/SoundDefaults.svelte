@@ -1,6 +1,6 @@
 <script lang="ts">
   import { corpora } from '#lib/voice.ts';
-  import { CHIPS, CONSOLE_NAMES, soundsVoice } from '#lib/ytpmv/model.ts';
+  import { CHIP_FLAVOURS, CHIPS, CONSOLE_NAMES, soundsVoice, splitChipFlavour } from '#lib/ytpmv/model.ts';
 
   let {
     voice = $bindable(''),
@@ -35,6 +35,21 @@
   const CHIP_ONLY = '__chip__';
   const voiceSelectValue = $derived(synth ? CHIP_ONLY : voice);
 
+  const flavourSplit = $derived(splitChipFlavour(chip));
+  const flavourOptions = $derived(CHIP_FLAVOURS[flavourSplit.machine] ?? []);
+  const showFlavour = $derived(flavourOptions.length > 0 && !soundsVoice(chip));
+
+  function onChipSelect(val: string) {
+    // Re-picking the same machine keeps its flavour; a new machine resets it.
+    if (val !== flavourSplit.machine) chip = val;
+    onchipchange?.();
+  }
+
+  function onFlavourSelect(val: string) {
+    chip = val ? `${flavourSplit.machine}-${val}` : flavourSplit.machine;
+    onchipchange?.();
+  }
+
   function onVoiceSelect(val: string) {
     if (val === CHIP_ONLY) {
       synth = true;
@@ -65,7 +80,7 @@
 
   <label title="Choose the console for the whole song. Auto tracks follow this choice; individual instrument overrides stay as chosen.">
     Global chip
-    <select bind:value={chip} aria-label="Global chip" onchange={() => onchipchange?.()}>
+    <select value={flavourSplit.machine} aria-label="Global chip" onchange={(e) => onChipSelect((e.currentTarget as HTMLSelectElement).value)}>
       <option value="">No emulation</option>
       <optgroup label="Chip instruments">
         {#each synthChips as c (c)}
@@ -79,6 +94,18 @@
       </optgroup>
     </select>
   </label>
+
+  {#if showFlavour}
+    <label title="Named instrument bank for this chip: every auto track uses the bank's instruments and drums.">
+      Flavour
+      <select value={flavourSplit.flavour} aria-label="Chip flavour" onchange={(e) => onFlavourSelect((e.currentTarget as HTMLSelectElement).value)}>
+        <option value="">Default</option>
+        {#each flavourOptions as f (f.value)}
+          <option value={f.value}>{f.label}</option>
+        {/each}
+      </select>
+    </label>
+  {/if}
 
   <span id="chip-about" class="chip-about">{chipAbout}</span>
 

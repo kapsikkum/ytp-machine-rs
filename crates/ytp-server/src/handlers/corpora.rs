@@ -1,14 +1,14 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Multipart, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
 use ytp_core::{CorpusEvent, Error, Event};
@@ -507,6 +507,19 @@ pub async fn diagnostics(
     Ok(Json(st.corpora.diagnostics(&name).await?))
 }
 
+struct TempFileStream(tokio::sync::mpsc::Receiver<std::io::Result<Bytes>>);
+
+impl futures_util::Stream for TempFileStream {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
+}
+
 /// `GET /api/corpora/{name}/export`: pack the corpus into a `.tar.zst` bundle and stream it.
 pub async fn export(
     State(st): State<AppState>,
@@ -517,27 +530,52 @@ pub async fn export(
     let corpus_dir = st.corpora.dir(&name);
     let tmp_dir = st.config.data_dir.join("tmp");
     let _ = std::fs::create_dir_all(&tmp_dir);
-    let out_path = tmp_dir.join(format!(
+    let tmp = TempFile(tmp_dir.join(format!(
         "export-{}-{}-{:016x}.tar.zst",
         name,
         std::process::id(),
         rand::random::<u64>()
-    ));
-    let out_path2 = out_path.clone();
+    )));
+    let out_path2 = tmp.0.clone();
     tokio::task::spawn_blocking(move || ytp_corpus::bundle::pack_corpus(&corpus_dir, &out_path2))
         .await
         .map_err(Error::internal)??;
 
-    let bytes = tokio::fs::read(&out_path).await.map_err(Error::from);
-    let _ = tokio::fs::remove_file(&out_path).await;
-    let bytes = bytes?;
+    let mut file = tokio::fs::File::open(&tmp.0).await.map_err(Error::from)?;
+    let content_len = file.metadata().await.ok().map(|m| m.len());
 
-    let mut res = (StatusCode::OK, bytes).into_response();
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(4);
+    tokio::spawn(async move {
+        let _tmp = tmp;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match file.read(&mut buf).await {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(Ok(Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut res = Response::new(Body::from_stream(TempFileStream(rx)));
+    *res.status_mut() = StatusCode::OK;
     let h = res.headers_mut();
     h.insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("application/zstd"),
     );
+    if let Some(len) = content_len {
+        if let Ok(v) = axum::http::HeaderValue::from_str(&len.to_string()) {
+            h.insert(axum::http::header::CONTENT_LENGTH, v);
+        }
+    }
     if let Ok(v) = axum::http::HeaderValue::from_str(&format!(
         "attachment; filename=\"{name}.tar.zst\""
     )) {

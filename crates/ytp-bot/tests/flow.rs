@@ -319,7 +319,7 @@ fn msg(text: &str) -> ChatEvent {
 
 fn open_policy() -> BotPolicy {
     BotPolicy {
-        default_role: "guest".into(),
+        default_role: Some("guest".into()),
         ..Default::default()
     }
 }

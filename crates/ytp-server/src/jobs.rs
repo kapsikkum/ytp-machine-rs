@@ -862,24 +862,11 @@ fn apply_sing_vocode(
         vocoded.push(tok.is_some_and(|t| t.vocode));
     }
 
-    // 3. Optional MIDI melody from user's ytpmv library or filesystem path.
+    // 3. Optional MIDI melody from user's ytpmv library.
     let melody = if !opts.sing_midi.is_empty() {
         let part_filter = (!opts.sing_part.is_empty()).then_some(opts.sing_part.as_str());
-        let song = st.ytpmv.load_song(owner, &opts.sing_midi).ok().or_else(|| {
-            let p = Path::new(&opts.sing_midi);
-            if p.is_file() {
-                let bytes = std::fs::read(p).ok()?;
-                let title = p
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("melody");
-                ytp_music::music::parse(&bytes, title).ok().map(Arc::new)
-            } else {
-                None
-            }
-        });
-        match song {
-            Some(s) => {
+        match st.ytpmv.load_song(owner, &opts.sing_midi) {
+            Ok(s) => {
                 let notes = midi_melody(&s, part_filter);
                 if notes.is_empty() {
                     warnings.push(format!("sing_midi {:?} had no pitched notes", opts.sing_midi));
@@ -888,7 +875,7 @@ fn apply_sing_vocode(
                     Some(notes)
                 }
             }
-            None => {
+            Err(_) => {
                 warnings.push(format!("sing_midi {:?} could not be loaded", opts.sing_midi));
                 None
             }

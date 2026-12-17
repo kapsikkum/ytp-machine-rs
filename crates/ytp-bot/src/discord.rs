@@ -464,7 +464,7 @@ impl ChatTransport for DiscordTransport {
         let attachment = || serenity::CreateAttachment::bytes(data.clone(), file.filename.clone());
         let too_big = |e: &dyn std::fmt::Display| {
             BotError::user(format!(
-                "The upload failed ({e}). Discord may be capping uploads below this video's size; try a shorter one (max=30)."
+                "The upload failed ({e}). Discord may be capping uploads below this video's size; try a shorter clip or lower `max`."
             ))
         };
 
@@ -501,16 +501,17 @@ fn is_too_large(e: &serenity::HttpError) -> bool {
 // ── slash commands ────────────────────────────────────────────────────────
 
 const SLASH_HELP: &str = "\
-**/ytp say** `text` — a video of the voice saying it (`subs:false` drops the captions)
-**/ytp mv** — a MIDI file as a YTPMV, one tile per instrument. Attach the file, or leave it \
-off to use the last one posted here
-  `parts:` choose a part's word or tweak it, e.g. `lead=yeah kick=boom octave:bass=+1 chip=nes`
-  `max:` the longest the video may be, in seconds
-**/ytp mv-info** — what the song is and which word each part would use
-**/ytp voices** — the voices available
+**/ytp say** `text` [`subs:false`] — video of the voice saying it (`subs:false` drops captions)
+**/ytp mv** [`midi:`] [`parts:`] [`max:`] — MIDI file as a YTPMV (attach `midi:`, or omit to use the last MIDI posted here if message content is enabled; `max:` caps length in seconds)
+  `parts:` part words (`lead=yeah kick=boom`, `hats=mute`, `_` for spaces, `*noise*`, `/phoneme/`) & options:
+  • **Chips** (`chip=`): `md`, `md-s2`, `md-s3k`, `md-sor2`, `nes`, `nes-smb3`, `gb`, `gb-rby`, `gbc`, `gbc-rby`, `snes`, `sms`, `opl2`, `opl3`, `sid`, `sid8580` (add `-voice` to keep the voice; `off` disables)
+  • **Song**: `vary=off|rotate|random|ultra`, `jitter=on|off`, `speed=`, `transpose=`/`key=`, `flip=`, `flash=`, `dim=`, `labels=`, `balance=on|off`
+  • **Per-part**: `octave:<p>=`, `mode:<p>=perfect|tape|raw`, `tone:<p>=`, `program:<p>=0..127`, `pan:<p>=`, `sustain:<p>=note|ring`, `take:<p>=`, `transpose:<p>=`, `volume:<p>=`
+**/ytp mv-info** [`midi:`] — song summary & each part's word (optional `midi:`)
+**/ytp voices** — list available voices
 **/ytp voice** `name` — switch your voice (only affects you)
-**/ytp queue** — how many videos are waiting
-Works in servers and in DMs (with a user install: group DMs and any server you installed the app into yourself) — no `!ytp` prefix needed";
+**/ytp queue** — how many videos are running and waiting
+Works in servers and DMs (with a user install: group DMs & any server you installed the app into) — no `!ytp` prefix needed";
 
 async fn author_roles(ctx: Context<'_>) -> Vec<String> {
     if let Some(m) = ctx.author_member().await {
@@ -627,7 +628,10 @@ async fn run_slash(
         role_ids: author_roles(ctx).await,
         guild: ctx.guild_id().map(|g| g.to_string()),
     };
-    ctx.data().core.handle(event, &transport).await;
+    ctx.data()
+        .core
+        .handle_with_prefix(event, &transport, "/ytp")
+        .await;
     if !transport.answered() {
         let _ = transport.send(&ctx.channel_id().to_string(), "Done.", None).await;
     }
@@ -675,11 +679,11 @@ async fn say(
 #[poise::command(slash_command)]
 async fn mv(
     ctx: Context<'_>,
-    #[description = "The MIDI file (default: the last one posted in this channel)"]
+    #[description = "MIDI file (optional: uses last MIDI posted here if message content is enabled)"]
     midi: Option<serenity::Attachment>,
-    #[description = "Part words and settings, e.g. lead=yeah kick=boom octave:bass=+1 chip=nes"]
+    #[description = "Part words & options, e.g. lead=yeah kick=boom octave:bass=+1 chip=md vary=rotate"]
     parts: Option<String>,
-    #[description = "Longest video, in seconds"]
+    #[description = "Max video length in seconds (clamped to server limit)"]
     #[min = 1]
     #[max = 600]
     max: Option<u32>,
@@ -700,7 +704,7 @@ async fn mv(
 #[poise::command(slash_command, rename = "mv-info")]
 async fn mv_info(
     ctx: Context<'_>,
-    #[description = "The MIDI file (default: the last one posted in this channel)"]
+    #[description = "MIDI file (optional: uses last MIDI posted here if message content is enabled)"]
     midi: Option<serenity::Attachment>,
 ) -> Result<(), Error> {
     let prefix = ctx.data().core.prefix().to_string();
@@ -714,7 +718,7 @@ async fn voices(ctx: Context<'_>) -> Result<(), Error> {
     run_slash(ctx, format!("{prefix} voices"), None).await
 }
 
-/// Switch the voice for everyone.
+/// Switch your voice (only affects you).
 #[poise::command(slash_command)]
 async fn voice(
     ctx: Context<'_>,
@@ -726,7 +730,7 @@ async fn voice(
     run_slash(ctx, format!("{prefix} voice {name}"), None).await
 }
 
-/// How many videos are waiting.
+/// How many videos are running and waiting.
 #[poise::command(slash_command)]
 async fn queue(ctx: Context<'_>) -> Result<(), Error> {
     let prefix = ctx.data().core.prefix().to_string();
@@ -1025,5 +1029,10 @@ mod tests {
         assert_eq!(preset_for(Some(T::Tier1)), "discord-25mb");
         assert_eq!(preset_for(Some(T::Tier2)), "discord-50mb");
         assert_eq!(preset_for(Some(T::Tier3)), "discord-50mb");
+    }
+
+    #[test]
+    fn slash_help_fits_in_discord_message_limit() {
+        assert!(SLASH_HELP.chars().count() <= MESSAGE_LIMIT);
     }
 }

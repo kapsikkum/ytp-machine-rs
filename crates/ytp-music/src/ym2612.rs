@@ -1042,6 +1042,120 @@ fn build_patches() -> Vec<Patch> {
             ],
         )
     });
+
+    // ── Sonic 2 flavour melodic patches: voices 0/2/3/7 decoded from the
+    // Emerald Hill Zone bank in s2disasm (sound/music/82 - EHZ.asm), in the
+    // order its FM tracks use them (3 = main melody, 7 = bass, 2 = stabs,
+    // 0 = additive sparkle). Drum kits for this game are above.
+    v.push(patch(
+        "s2-lead",
+        "Sonic 2 (Emerald Hill) lead voice, as ripped",
+        5,
+        7,
+        1.3,
+        [
+            op(1.0, 0, 0, 15, 5, 1, 0, 11, 0),
+            op(1.0, 5, 0, 20, 5, 2, 0, 11, 0),
+            op(1.0, 2, 0, 20, 5, 2, 0, 11, 0),
+            op(1.0, 0, 25, 18, 10, 2, 0, 11, 0),
+        ],
+    ));
+    v.push(patch(
+        "s2-bass",
+        "Sonic 2 (Emerald Hill) bass voice, as ripped",
+        0,
+        1,
+        3.0,
+        [
+            op(0.0, 0, 0, 31, 10, 2, 3, 15, 1),
+            op(0.0, 3, 19, 31, 10, 2, 4, 15, 1),
+            op(0.0, 7, 45, 31, 14, 2, 4, 15, 0),
+            op(10.0, 0, 36, 31, 18, 2, 0, 15, 0),
+        ],
+    ));
+    v.push(patch(
+        "s2-chord",
+        "Sonic 2 (Emerald Hill) stab voice, as ripped",
+        5,
+        7,
+        1.4,
+        [
+            op(2.0, 0, 4, 14, 10, 1, 14, 15, 0),
+            op(1.0, 0, 4, 12, 7, 1, 14, 15, 2),
+            op(2.0, 0, 4, 14, 10, 1, 0, 15, 0),
+            op(2.0, 0, 26, 20, 8, 1, 0, 15, 0),
+        ],
+    ));
+    v.push(patch(
+        "s2-arp",
+        "Sonic 2 (Emerald Hill) additive sparkle voice, as ripped",
+        7,
+        0,
+        1.0,
+        [
+            op(2.0, 0, 0, 31, 14, 5, 2, 4, 0),
+            op(1.0, 0, 0, 31, 14, 5, 2, 5, 0),
+            op(0.0, 0, 0, 31, 14, 5, 2, 5, 0),
+            op(5.0, 0, 0, 31, 14, 5, 2, 5, 0),
+        ],
+    ));
+
+    // ── Sonic 3 & Knuckles flavour melodic patches: voices decoded from
+    // the game's Universal Voice Bank (skdisasm, Sound/Z80 Sound Driver.asm)
+    // — 0x20 "Nice Synth like lead", 0x15 "Picked Bass" (Angel Island's bass
+    // line alternates it with 0x14), 0x18 "Pipe Organ", 0x11 "Synth Brass 2".
+    v.push(patch(
+        "s3k-lead",
+        "Sonic 3 & Knuckles: Nice Synth like lead, as ripped",
+        6,
+        7,
+        1.3,
+        [
+            op(1.0, 3, 15, 31, 0, 0, 0, 10, 0),
+            op(2.0, 3, 15, 31, 0, 0, 0, 10, 0),
+            op(1.0, 7, 15, 31, 6, 0, 6, 10, 0),
+            op(7.0, 7, 27, 31, 13, 1, 8, 5, 0),
+        ],
+    ));
+    v.push(patch(
+        "s3k-bass",
+        "Sonic 3 & Knuckles: Picked Bass, as ripped",
+        0,
+        5,
+        1.0,
+        [
+            op(1.0, 0, 0, 31, 5, 3, 5, 15, 0),
+            op(0.0, 3, 30, 29, 6, 2, 2, 15, 0),
+            op(0.0, 0, 20, 31, 19, 4, 3, 15, 0),
+            op(1.0, 7, 14, 31, 19, 4, 3, 15, 0),
+        ],
+    ));
+    v.push(patch(
+        "s3k-chord",
+        "Sonic 3 & Knuckles: Pipe Organ, as ripped",
+        7,
+        0,
+        1.2,
+        [
+            op(1.0, 7, 0, 31, 3, 2, 0, 15, 0),
+            op(2.0, 3, 0, 31, 5, 2, 0, 15, 0),
+            op(4.0, 7, 10, 31, 10, 3, 0, 15, 0),
+            op(4.0, 3, 10, 31, 10, 3, 0, 15, 0),
+        ],
+    ));
+    v.push(patch(
+        "s3k-rhythm",
+        "Sonic 3 & Knuckles: Synth Brass 2, as ripped",
+        5,
+        7,
+        1.3,
+        [
+            op(2.0, 0, 0, 20, 10, 10, 5, 15, 0),
+            op(1.0, 0, 2, 31, 2, 2, 5, 15, 0),
+            op(0.0, 0, 0, 31, 2, 2, 5, 15, 0),
+            op(1.0, 0, 28, 18, 7, 2, 5, 15, 0),
+        ],
+    ));
     v
 }
 
@@ -1674,6 +1788,47 @@ pub fn patch_for(role: &str, program: Option<u8>) -> &'static Patch {
         _ => None,
     };
     patch_by_name(by_role.or(named).unwrap_or("lead")).unwrap()
+}
+
+/// The patch `role` gets under Mega Drive `flavour` ("s2", "sor2", …), or
+/// `None` when this chip has no such flavour. Flavoured drums come from the
+/// per-game kits in [`DRUMS`]; melodic parts from the flavour patches.
+pub fn patch_for_flavour(flavour: Option<&str>, role: &str, program: Option<u8>) -> Option<&'static Patch> {
+    let flavour = flavour?;
+    let head = role.split(':').next().unwrap_or("");
+    if head == "drums" {
+        let group = role.split(':').next_back().unwrap_or("");
+        let prefix = match flavour {
+            "s2" => "s2-",
+            "sor2" => "sor2-",
+            "s3k" => "s3k-",
+            "tf4" => "tf4-",
+            "cvb" => "cvb-",
+            _ => return None,
+        };
+        return DRUMS
+            .iter()
+            .find(|(g, n)| *g == group && n.starts_with(prefix))
+            .and_then(|(_, n)| patch_by_name(n));
+    }
+    let _ = program;
+    let name = match (flavour, head) {
+        ("s2", "bass") => "s2-bass",
+        ("s2", "lead") => "s2-lead",
+        ("s2", "chords") => "s2-chord",
+        ("s2", "rhythm") => "s2-arp",
+        ("s3k", "bass") => "s3k-bass",
+        ("s3k", "lead") => "s3k-lead",
+        ("s3k", "chords") => "s3k-chord",
+        ("s3k", "rhythm") => "s3k-rhythm",
+        // No ripped SoR2 melodic bank available: its flavour is the drum
+        // kit above over the shared melodic patches.
+        ("sor2", "bass") => "bass",
+        ("sor2", "lead") => "lead",
+        ("sor2", "chords" | "rhythm") => "stab",
+        _ => return None,
+    };
+    patch_by_name(name)
 }
 
 // `cdiv`/`C64` kept for future filter work parity with the other chips.

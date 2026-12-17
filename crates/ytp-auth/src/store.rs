@@ -5,8 +5,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde::Serialize;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions, SqliteSynchronous};
+use sqlx::{ConnectOptions, Connection, SqlitePool};
 use ytp_core::{Error, Result};
 
 use crate::permission::parse_lenient;
@@ -195,14 +195,32 @@ pub struct AuthStore {
 impl AuthStore {
     /// Open (creating if needed) the app database and bring it up to date.
     pub async fn open(path: &Path) -> Result<Self> {
+        // Set WAL mode once on a single setup connection so the runtime pool
+        // does not re-issue `PRAGMA journal_mode = WAL` on every new
+        // connection (which takes a write lock and can block up to busy_timeout).
+        let mut init_conn = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            .busy_timeout(Duration::from_secs(10))
+            .connect()
+            .await?;
+        sqlx::query("PRAGMA journal_mode = WAL")
+            .execute(&mut init_conn)
+            .await?;
+        sqlx::query("PRAGMA synchronous = NORMAL")
+            .execute(&mut init_conn)
+            .await?;
+        let _ = init_conn.close().await;
+
         let opts = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
             .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
+            .synchronous(SqliteSynchronous::Normal)
+            .busy_timeout(Duration::from_secs(10));
         let pool = SqlitePoolOptions::new()
-            .max_connections(8)
+            .min_connections(1)
+            .max_connections(4)
             .connect_with(opts)
             .await?;
         Self::from_pool(pool).await

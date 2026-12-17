@@ -343,7 +343,10 @@ async fn post_synth_http(base_url: &str, payload: &Value) -> Result<Value, ApiEr
     })?;
 
     let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(600), stream.read_to_end(&mut raw))
+    tokio::time::timeout(
+        Duration::from_secs(600),
+        stream.take(64 * 1024 * 1024).read_to_end(&mut raw),
+    )
         .await
         .map_err(|_| {
             ApiError::new(

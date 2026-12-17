@@ -60,6 +60,7 @@ pub struct CacheStats {
     pub bytes: u64,
 }
 
+#[derive(Clone)]
 pub struct ClipCache {
     shared: Arc<Shared>,
     tx: SyncSender<Job>,
@@ -239,7 +240,9 @@ impl Shared {
         if path.is_file() {
             return true;
         }
-        let tmp = self.dir.join(format!("{}.tmp", job.key));
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = self.dir.join(format!("{}.{}.tmp", job.key, seq));
         let mut cmd = std::process::Command::new(&self.ffmpeg);
         cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostdin"])
             .args(["-ss", &format!("{:.4}", job.start), "-t", &format!("{:.4}", job.read)])

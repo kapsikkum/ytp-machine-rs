@@ -10,7 +10,7 @@ pub mod tone;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use rand::Rng;
 use serde::Serialize;
@@ -111,6 +111,7 @@ pub(crate) async fn open_ro(db: &Path) -> Result<SqliteConnection> {
     SqliteConnectOptions::new()
         .filename(db)
         .read_only(true)
+        .busy_timeout(Duration::from_secs(5))
         .connect()
         .await
         .map_err(|e| Error::invalid(format!("not a readable corpus database: {e}")))
@@ -120,6 +121,7 @@ pub async fn open_rw(db: &Path) -> Result<SqliteConnection> {
     SqliteConnectOptions::new()
         .filename(db)
         .read_only(false)
+        .busy_timeout(Duration::from_secs(5))
         .connect()
         .await
         .map_err(|e| Error::invalid(format!("not a writable corpus database: {e}")))

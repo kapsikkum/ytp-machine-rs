@@ -79,15 +79,20 @@ impl FromRequestParts<AppState> for ClientIp {
 
 pub fn client_ip(st: &AppState, headers: &HeaderMap, ext: &axum::http::Extensions) -> String {
     if st.config.trust_proxy {
-        if let Some(first) = headers
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ip.to_string();
+        }
+        if let Some(ip) = headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.rsplit(',').map(str::trim).find(|s| !s.is_empty()))
         {
-            let ip = first.trim();
-            if !ip.is_empty() {
-                return ip.to_string();
-            }
+            return ip.to_string();
         }
     }
     ext.get::<ConnectInfo<SocketAddr>>()
@@ -123,10 +128,11 @@ fn query_token(uri: &axum::http::Uri) -> Option<String> {
 
 fn is_https(st: &AppState, headers: &HeaderMap) -> bool {
     st.config.secure_cookies
-        || headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+        || (st.config.trust_proxy
+            && headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("https")))
 }
 
 pub fn session_cookie(
@@ -185,11 +191,22 @@ fn is_throttled(m: &Method, path: &str) -> bool {
     }
     // Uploading, renaming and deleting a MIDI file is cheap; only the routes
     // that make audio or video count.
-    path == "/api/ytp/generate"
-        || (path.starts_with("/api/jobs/") && path.ends_with("/export"))
+    (path.starts_with("/api/jobs/") && path.ends_with("/export"))
+        || (path.starts_with("/api/projects/") && path.ends_with("/render"))
+        || (path.starts_with("/api/corpora/") && path.ends_with("/splice/preview"))
         || matches!(
             path,
-            "/api/ytpmv/sample" | "/api/ytpmv/sample/audio" | "/api/ytpmv/preview" | "/api/ytpmv/preview-mix" | "/api/ytpmv/render"
+            "/api/ytp/generate"
+                | "/api/ytp/generate/batch"
+                | "/api/preview"
+                | "/api/synth/generate"
+                | "/api/ytpmv/sample"
+                | "/api/ytpmv/sample/audio"
+                | "/api/ytpmv/sample/video"
+                | "/api/ytpmv/preview"
+                | "/api/ytpmv/preview-mix"
+                | "/api/ytpmv/preview-stream"
+                | "/api/ytpmv/render"
         )
 }
 

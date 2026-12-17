@@ -176,6 +176,28 @@ export const CONSOLE_NAMES: Record<string, string> = {
   sid8580: 'Commodore 64 (8580)'
 };
 
+/** Named instrument banks a chip can be played in, picked next to the chip. */
+export const CHIP_FLAVOURS: Record<string, { value: string; label: string }[]> = {
+  nes: [{ value: 'smb3', label: 'SMB3' }],
+  md: [
+    { value: 's2', label: 'Sonic 2' },
+    { value: 's3k', label: 'Sonic 3 & Knuckles' },
+    { value: 'sor2', label: 'Streets of Rage 2' }
+  ],
+  gb: [{ value: 'rby', label: 'Pokémon Red/Blue' }],
+  gbc: [{ value: 'rby', label: 'Pokémon Red/Blue' }]
+};
+
+/** Split `nes-smb3` into its machine and flavour; plain chips have no flavour. */
+export function splitChipFlavour(chip: string): { machine: string; flavour: string } {
+  for (const [machine, flavours] of Object.entries(CHIP_FLAVOURS)) {
+    for (const f of flavours) {
+      if (chip === `${machine}-${f.value}`) return { machine, flavour: f.value };
+    }
+  }
+  return { machine: chip, flavour: '' };
+}
+
 export const DEFAULT_MACHINE_OF: Record<string, string> = {
   md: 'md',
   nes: 'nes',

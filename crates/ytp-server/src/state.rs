@@ -109,6 +109,8 @@ pub struct Inner {
     pub ytpmv: crate::ytpmv::Service,
     /// Timeline projects: plans, project renders, previews and their caches.
     pub projects: crate::projects::Service,
+    /// Shared cut-clip disk cache used by the renderer and timeline projects.
+    pub clip_cache: Option<ClipCache>,
     /// Native pure-Rust Qwen3-TTS synthesis engine.
     pub synth: Arc<ytp_synth::SynthEngine>,
     /// What the chat bots report (empty until `bots::start` runs).
@@ -129,15 +131,37 @@ impl Deref for AppState {
 impl AppState {
     pub async fn new(config: Config) -> Result<Self> {
         let ffmpeg: std::path::PathBuf = config.ffmpeg.clone().unwrap_or_else(|| "ffmpeg".into());
-        let mut renderer = FfmpegRenderer::new(ffmpeg.clone());
-        if config.clip_cache_mb > 0 {
-            let dir = config.data_dir.join("cache").join("clips");
-            renderer = renderer.with_cache(ClipCache::new(dir, config.clip_cache_mb << 20, ffmpeg));
+        let clip_cache = (config.clip_cache_mb > 0).then(|| {
+            ClipCache::new(
+                config.data_dir.join("cache").join("clips"),
+                config.clip_cache_mb << 20,
+                ffmpeg.clone(),
+            )
+        });
+        let mut renderer = FfmpegRenderer::new(ffmpeg);
+        if let Some(cache) = clip_cache.clone() {
+            renderer = renderer.with_cache(cache);
         }
-        Self::with_renderer(config, Arc::new(renderer)).await
+        Self::with_renderer_and_cache(config, Arc::new(renderer), clip_cache).await
     }
 
     pub async fn with_renderer(config: Config, renderer: Arc<dyn Renderer>) -> Result<Self> {
+        let ffmpeg = config.ffmpeg.clone().unwrap_or_else(|| "ffmpeg".into());
+        let clip_cache = (config.clip_cache_mb > 0).then(|| {
+            ClipCache::new(
+                config.data_dir.join("cache").join("clips"),
+                config.clip_cache_mb << 20,
+                ffmpeg,
+            )
+        });
+        Self::with_renderer_and_cache(config, renderer, clip_cache).await
+    }
+
+    async fn with_renderer_and_cache(
+        config: Config,
+        renderer: Arc<dyn Renderer>,
+        clip_cache: Option<ClipCache>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(&config.data_dir)?;
         let ffmpeg = config.ffmpeg.clone().unwrap_or_else(|| "ffmpeg".into());
         let (presets, preset_problems) =
@@ -156,11 +180,7 @@ impl AppState {
         let (events, _) = broadcast::channel(256);
         let jobs = Jobs::new(&config.data_dir, config.job_workers, events.clone());
         let media = crate::media::Service::new(&config.data_dir);
-        // ClipCache is not Clone: the projects renderer opens a second handle on the same
-        // content-addressed directory so previews reuse cut clips too.
-        let project_cache = (config.clip_cache_mb > 0)
-            .then(|| ClipCache::new(config.data_dir.join("cache").join("clips"), config.clip_cache_mb << 20, ffmpeg.clone()));
-        let projects = crate::projects::Service::new(&config.data_dir, ffmpeg.clone(), encoder.clone(), project_cache);
+        let projects = crate::projects::Service::new(&config.data_dir, ffmpeg.clone(), encoder.clone(), clip_cache.clone());
         let synth = Arc::new(ytp_synth::SynthEngine::new(config.data_dir.clone(), ffmpeg.clone()));
         let ytpmv = crate::ytpmv::Service::new(&config.data_dir, ffmpeg);
         let runtime_settings = RwLock::new(RuntimeSettings {
@@ -184,6 +204,7 @@ impl AppState {
             runtime_settings,
             ytpmv,
             projects,
+            clip_cache,
             synth,
             bots: crate::bots::BotRegistry::default(),
         }));
@@ -206,13 +227,17 @@ impl AppState {
         self.waveforms.clear();
         self.media.clear_cache();
         self.synth.clear_prompt_cache();
-        let clip_cache = self.config.data_dir.join("cache").join("clips");
-        if clip_cache.is_dir() {
-            if let Ok(rd) = std::fs::read_dir(&clip_cache) {
-                for entry in rd.flatten() {
-                    let p = entry.path();
-                    if p.is_file() {
-                        let _ = std::fs::remove_file(&p);
+        if let Some(c) = &self.clip_cache {
+            c.clear();
+        } else {
+            let clip_cache = self.config.data_dir.join("cache").join("clips");
+            if clip_cache.is_dir() {
+                if let Ok(rd) = std::fs::read_dir(&clip_cache) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.is_file() {
+                            let _ = std::fs::remove_file(&p);
+                        }
                     }
                 }
             }

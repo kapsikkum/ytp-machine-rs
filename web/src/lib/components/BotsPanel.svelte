@@ -302,7 +302,14 @@
         </label>
         <label>
           <span>default role</span>
-          <input type="text" bind:value={defaultRole} oninput={markDirty} autocomplete="off" />
+          <input
+            type="text"
+            bind:value={defaultRole}
+            oninput={markDirty}
+            placeholder="inherit bot user's roles"
+            autocomplete="off"
+          />
+          <span class="hint">leave blank to inherit bot user's roles</span>
         </label>
         <label>
           <span>prefix</span>

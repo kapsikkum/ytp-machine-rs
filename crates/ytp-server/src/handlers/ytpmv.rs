@@ -475,6 +475,12 @@ async fn prepare_preview_mix(st: &AppState, me: &CurrentUser, body: &Value) -> A
     };
     let opts = mix::preview_options(&options, seconds, keyboard);
 
+    // Fail fast with a readable error instead of dying mid-stream in the
+    // mixer: with every part muted there is nothing to preview. (Solo is
+    // already baked into the mute flags by the caller.)
+    if !parts.is_empty() && parts.iter().all(|p| truthy(p.get("mute"))) {
+        return Err(Error::invalid("Every track is muted — unmute a track to hear the preview.").into());
+    }
     let corpus = default_voice(st, body.get("voice").and_then(Value::as_str)).await?;
     if corpus.is_none() && !opts.synth {
         return Err(Error::invalid("no corpus is installed").into());

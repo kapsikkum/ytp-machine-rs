@@ -872,6 +872,12 @@
 
   async function streamMix(s: Song, sig: string, start: number, range: { from: number; length: number } | null): Promise<void> {
     stop();
+    const anySolo = s.parts.some((p) => p.solo);
+    if (!s.parts.some((p) => !p.mute && (!anySolo || p.solo))) {
+      status = 'Every track is muted — unmute a track to hear the preview.';
+      statusError = true;
+      return;
+    }
     const token = playToken;
     const abort = new AbortController();
     ctl = abort;
@@ -1368,7 +1374,7 @@
         name: targetJob.title || fullJob.text || song?.title || undefined,
         save: true
       });
-      await goto(`/?project=${r.id}`);
+      await goto(`/studio?project=${r.id}`);
     } catch (e) {
       queueError = errorText(e);
     }

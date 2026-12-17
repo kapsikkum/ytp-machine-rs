@@ -266,7 +266,7 @@
       if (!r.project) throw new Error('the server returned no planned project');
       const created = await api.projects.create(r.project, title);
       if (destroyed) return;
-      await goto(`/?project=${created.id}`);
+      await goto(`/studio?project=${created.id}`);
     } catch (e) {
       if (!destroyed) ytpmvError = errorText(e);
     } finally {
@@ -302,7 +302,7 @@
   <section class="card dock-card">
     <div class="dock-head">
       <span class="section-label">mini say</span>
-      <a class="dock-link" href="/ytp">full say ↗</a>
+      <a class="dock-link" href="/">full say ↗</a>
     </div>
 
     <label class="field">

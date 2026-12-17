@@ -10,6 +10,26 @@ use crate::{gb, nes, sid, sms, ym2612};
 /// Every chip setting a song can be played through, including `-voice` variants.
 pub const CHIPS: &[&str] = &["md", "nes", "sms", "snes", "gb", "gbc", "opl2", "opl3", "sid", "sid8580"];
 
+/// Named instrument banks a chip can be played in: `(machine, flavour)`.
+/// A flavour is selected as `<chip>-<flavour>` (e.g. `nes-smb3`, `md-s2`).
+pub const FLAVOURS: &[(&str, &str)] = &[
+    ("nes", "smb3"),
+    ("md", "s2"),
+    ("md", "sor2"),
+    ("md", "s3k"),
+    ("gb", "rby"),
+    ("gbc", "rby"),
+];
+
+/// The `(machine, flavour)` a chip setting asks for, if it is a known flavour.
+pub fn flavour_of(chip: &str) -> Option<(&'static str, &'static str)> {
+    let (machine, flavour) = chip.split_once('-')?;
+    FLAVOURS
+        .iter()
+        .find(|(m, f)| *m == machine && *f == flavour)
+        .copied()
+}
+
 /// Which machine *asked* means, or `None` for none.
 pub fn which_chip(asked: &str) -> Option<String> {
     let name = asked.trim().to_lowercase();
@@ -17,10 +37,14 @@ pub fn which_chip(asked: &str) -> Option<String> {
         "megadrive" => "md".to_string(),
         "megadrive-voice" => "md-voice".to_string(),
         "genesis" | "true" | "on" | "yes" => "md".to_string(),
-        other => other.to_string(),
+        other => match other.strip_prefix("megadrive-") {
+            Some(rest) => format!("md-{rest}"),
+            None => other.to_string(),
+        },
     };
     let machine = name.split('-').next().unwrap_or("");
-    let ok = CHIPS.contains(&machine) && (name == machine || name == format!("{machine}-voice"));
+    let ok = CHIPS.contains(&machine)
+        && (name == machine || name == format!("{machine}-voice") || flavour_of(&name).is_some());
     ok.then_some(name)
 }
 
@@ -55,13 +79,23 @@ pub fn chip_tone(part: &Part, chip: &str, as_bass: bool, program: Option<u8>, vo
         return sampled_tone(machine).unwrap_or("dac").to_string();
     }
     let role = if as_bass && !part.is_drums() { "bass" } else { part.role.as_str() };
+    let flavour = if mode.is_empty() || mode == "voice" { None } else { Some(mode) };
     match machine {
-        "nes" => nes::voice_for(role, program).name.to_string(),
+        "nes" => nes::voice_for_flavour(flavour, role, program)
+            .unwrap_or_else(|| nes::voice_for(role, program))
+            .name
+            .to_string(),
         "sms" => sms::voice_for(role, program).name.to_string(),
-        "gb" | "gbc" => gb::voice_for(role, program).name.to_string(),
+        "gb" | "gbc" => gb::voice_for_flavour(flavour, role, program)
+            .unwrap_or_else(|| gb::voice_for(role, program))
+            .name
+            .to_string(),
         "opl2" | "opl3" | "snes" => machine.to_string(),
         "sid" | "sid8580" => sid::voice_for(role, program).name.to_string(),
-        _ => ym2612::patch_for(role, program).name.to_string(),
+        _ => ym2612::patch_for_flavour(flavour, role, program)
+            .unwrap_or_else(|| ym2612::patch_for(role, program))
+            .name
+            .to_string(),
     }
 }
 
@@ -90,4 +124,56 @@ pub fn octaves_to_fit(notes: &[Note], floor: f64, shift: i32) -> i32 {
         up += 1;
     }
     up
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn part(role: &str) -> Part {
+        Part {
+            id: "p".into(),
+            name: role.into(),
+            track: 0,
+            channel: 0,
+            program: None,
+            notes: Vec::new(),
+            role: role.into(),
+            drum_group: None,
+            pan: None,
+        }
+    }
+
+    #[test]
+    fn flavour_chip_names_parse() {
+        assert_eq!(which_chip("nes-smb3").as_deref(), Some("nes-smb3"));
+        assert_eq!(which_chip("md-s2").as_deref(), Some("md-s2"));
+        assert_eq!(which_chip("megadrive-sor2").as_deref(), Some("md-sor2"));
+        assert_eq!(which_chip("nes-voice").as_deref(), Some("nes-voice"));
+        assert_eq!(which_chip("nes"), Some("nes".into()));
+        assert_eq!(which_chip("nes-nope"), None);
+        assert_eq!(which_chip("sms-smb3"), None);
+        assert_eq!(flavour_of("md-sor2"), Some(("md", "sor2")));
+        assert_eq!(flavour_of("nes"), None);
+    }
+
+    #[test]
+    fn chip_tone_routes_flavours() {
+        assert_eq!(chip_tone(&part("lead"), "nes-smb3", false, None, false), "smb3-lead");
+        assert_eq!(chip_tone(&part("bass"), "nes-smb3", false, None, false), "smb3-bass");
+        assert_eq!(chip_tone(&part("chords"), "nes-smb3", false, None, false), "smb3-chord");
+        assert_eq!(chip_tone(&part("drums:kick"), "nes-smb3", false, None, false), "nes-kick");
+        assert_eq!(chip_tone(&part("lead"), "md-s2", false, None, false), "s2-lead");
+        assert_eq!(chip_tone(&part("bass"), "md-s2", false, None, false), "s2-bass");
+        assert_eq!(chip_tone(&part("drums:snare"), "md-s2", false, None, false), "s2-snare");
+        assert_eq!(chip_tone(&part("bass"), "md-sor2", false, None, false), "bass");
+        assert_eq!(chip_tone(&part("lead"), "md-s3k", false, None, false), "s3k-lead");
+        assert_eq!(chip_tone(&part("drums:kick"), "md-s3k", false, None, false), "s3k-kick");
+        assert_eq!(chip_tone(&part("lead"), "gb-rby", false, None, false), "rby-lead");
+        assert_eq!(chip_tone(&part("bass"), "gbc-rby", false, None, false), "rby-bass");
+        assert_eq!(chip_tone(&part("drums:hats"), "md-sor2", false, None, false), "sor2-hat");
+        // No flavour: the expressive defaults, unchanged routing.
+        assert_eq!(chip_tone(&part("lead"), "nes", false, None, false), "nes-lead");
+        assert_eq!(chip_tone(&part("lead"), "md", false, None, false), "lead");
+    }
 }

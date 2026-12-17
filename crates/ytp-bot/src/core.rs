@@ -173,6 +173,18 @@ impl BotCore {
     /// Handle one chat message. Errors that the person should see are sent as
     /// replies; nothing here is allowed to bring the adapter down.
     pub async fn handle(&self, event: ChatEvent, transport: &dyn ChatTransport) {
+        self.handle_with_prefix(event, transport, &self.config.prefix)
+            .await;
+    }
+
+    /// Handle one chat message while formatting help/usage hints with
+    /// `display_prefix` (for example `"/ytp"` for Discord slash commands).
+    pub async fn handle_with_prefix(
+        &self,
+        event: ChatEvent,
+        transport: &dyn ChatTransport,
+        display_prefix: &str,
+    ) {
         // Nothing from outside the allow-list is looked at, not even a MIDI
         // file someone else might later ask to be used.
         let allowed = match event.platform {
@@ -209,7 +221,7 @@ impl BotCore {
                 self.reply(
                     transport,
                     &event,
-                    &format!("{}{extra}", help_text(&self.config.prefix)),
+                    &format!("{}{extra}", help_text(display_prefix)),
                 )
                 .await;
                 return;
@@ -220,7 +232,7 @@ impl BotCore {
                     &event,
                     &format!(
                         "I don't know {:?} — try {} help",
-                        cmd.text, self.config.prefix
+                        cmd.text, display_prefix
                     ),
                 )
                 .await;
@@ -229,9 +241,23 @@ impl BotCore {
             _ => {}
         }
 
+        let effective_service_roles = match self.backend.service_identity(&self.service.username).await
+        {
+            Ok(id) => id.roles,
+            Err(e) => {
+                tracing::debug!(
+                    error = %e,
+                    user = %self.service.username,
+                    "could not refresh service user roles; using cached"
+                );
+                self.service.roles.clone()
+            }
+        };
         let roles = match event.platform {
-            Platform::Matrix => self.policy.matrix_roles(),
-            Platform::Discord => self.policy.discord_roles(&event.role_ids),
+            Platform::Matrix => self.policy.matrix_roles(&effective_service_roles),
+            Platform::Discord => self
+                .policy
+                .discord_roles(&event.role_ids, &effective_service_roles),
         };
         let (permissions, quota) = match self.backend.grants(&roles).await {
             Ok(v) => v,
@@ -353,8 +379,8 @@ impl BotCore {
         let result = match cmd.name {
             CommandName::Say => self.cmd_say(&event, &cmd, transport).await,
             CommandName::Mv => self.cmd_mv(&event, &cmd, transport).await,
-            CommandName::Info => self.cmd_info(&event, transport).await,
-            CommandName::Voices => self.cmd_voices(&event, transport).await,
+            CommandName::Info => self.cmd_info(&event, display_prefix, transport).await,
+            CommandName::Voices => self.cmd_voices(&event, display_prefix, transport).await,
             CommandName::Voice => self.cmd_voice(&event, &cmd, transport).await,
             CommandName::Queue => self.cmd_queue(&event, transport).await,
             CommandName::Help | CommandName::Unknown => Ok(()),
@@ -623,14 +649,19 @@ impl BotCore {
         Ok(())
     }
 
-    async fn cmd_info(&self, event: &ChatEvent, transport: &dyn ChatTransport) -> BotResult<()> {
+    async fn cmd_info(
+        &self,
+        event: &ChatEvent,
+        display_prefix: &str,
+        transport: &dyn ChatTransport,
+    ) -> BotResult<()> {
         let midi = self.midi_for(event, transport).await?;
         let voice = self.voice_for(event).await;
         let song = self
             .backend
             .ytpmv_info(&self.service, &midi, voice.as_deref())
             .await?;
-        let text = info_text(&song, &self.config.prefix);
+        let text = info_text(&song, display_prefix);
         let html = format!(
             "<pre>{}</pre>",
             text.replace('&', "&amp;")
@@ -646,7 +677,12 @@ impl BotCore {
         Ok(())
     }
 
-    async fn cmd_voices(&self, event: &ChatEvent, transport: &dyn ChatTransport) -> BotResult<()> {
+    async fn cmd_voices(
+        &self,
+        event: &ChatEvent,
+        display_prefix: &str,
+        transport: &dyn ChatTransport,
+    ) -> BotResult<()> {
         let voices = self.backend.list_voices().await?;
         let current = self.voice_for(event).await;
         let mut lines = vec!["Voices:".to_string()];
@@ -667,10 +703,8 @@ impl BotCore {
                     .unwrap_or_else(|| "? words".into())
             ));
         }
-        lines.push(format!(
-            "\n{} voice <name> to switch (your voice only)",
-            self.config.prefix
-        ));
+        let prefix = display_prefix.trim_end();
+        lines.push(format!("\n{prefix} voice <name> to switch (your voice only)"));
         self.reply(transport, event, &lines.join("\n")).await;
         Ok(())
     }
@@ -830,12 +864,254 @@ fn info_text(song: &SongInfo, prefix: &str) -> String {
             p.text.clone().unwrap_or_else(|| "—".into())
         ));
     }
-    lines.push(format!(
-        "Change one with e.g. {prefix} mv lead=yeah kick=boom"
-    ));
+    let prefix = prefix.trim_end();
+    let example = if prefix.starts_with('/') {
+        format!("{prefix} mv parts:lead=yeah kick=boom")
+    } else {
+        format!("{prefix} mv lead=yeah kick=boom")
+    };
+    lines.push(format!("Change one with e.g. {example}"));
     lines.join("\n")
 }
 
 fn truncate(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+
+    use async_trait::async_trait;
+    use ytp_auth::Quota;
+
+    use super::*;
+    use crate::backend::{EncodedFile, QueueStatus, SongPart, Voice};
+
+    struct RoleBackend {
+        service_roles: Mutex<Vec<String>>,
+        seen_roles: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl RoleBackend {
+        fn new(roles: Vec<String>) -> Arc<Self> {
+            Arc::new(Self {
+                service_roles: Mutex::new(roles),
+                seen_roles: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl BotBackend for RoleBackend {
+        async fn service_identity(&self, username: &str) -> BotResult<AppIdentity> {
+            Ok(AppIdentity {
+                username: username.into(),
+                roles: self.service_roles.lock().unwrap().clone(),
+                permissions: BTreeSet::new(),
+                quota: Quota::ZERO,
+            })
+        }
+
+        async fn grants(&self, roles: &[String]) -> BotResult<(BTreeSet<Permission>, Quota)> {
+            self.seen_roles.lock().unwrap().push(roles.to_vec());
+            let mut perms = BTreeSet::new();
+            if roles.iter().any(|r| r == "creator" || r == "admin") {
+                perms.insert(Permission::CorpusRead);
+            }
+            Ok((perms, Quota::ZERO))
+        }
+
+        async fn start_ytp(
+            &self,
+            _service: &AppIdentity,
+            _text: &str,
+            _subtitles: bool,
+            _voice: Option<&str>,
+        ) -> BotResult<String> {
+            unreachable!()
+        }
+
+        async fn ytpmv_info(
+            &self,
+            _service: &AppIdentity,
+            _midi: &MidiFile,
+            _voice: Option<&str>,
+        ) -> BotResult<SongInfo> {
+            Ok(SongInfo {
+                midi_id: "m1".into(),
+                title: "Song".into(),
+                description: "1 part".into(),
+                parts: vec![SongPart {
+                    id: "lead".into(),
+                    name: "Lead".into(),
+                    role: "lead".into(),
+                    instrument: "Piano".into(),
+                    text: Some("yeah".into()),
+                    octave: 0,
+                }],
+            })
+        }
+
+        async fn start_ytpmv(
+            &self,
+            _service: &AppIdentity,
+            _midi: &MidiFile,
+            _parts: &[PartChoice],
+            _options: &Value,
+            _voice: Option<&str>,
+        ) -> BotResult<String> {
+            unreachable!()
+        }
+
+        async fn list_voices(&self) -> BotResult<Vec<Voice>> {
+            Ok(vec![Voice {
+                name: "test".into(),
+                words: Some(10),
+                active: true,
+            }])
+        }
+
+        async fn switch_voice(&self, _service: &AppIdentity, _name: &str) -> BotResult<Voice> {
+            unreachable!()
+        }
+
+        async fn queue_status(&self) -> BotResult<QueueStatus> {
+            Ok(QueueStatus { running: 0, queued: 0 })
+        }
+
+        async fn wait_job(
+            &self,
+            _job_id: &str,
+            _on_progress: &(dyn for<'a> Fn(&'a JobProgress) + Send + Sync),
+        ) -> BotResult<FinishedJob> {
+            unreachable!()
+        }
+
+        async fn encode_result(
+            &self,
+            _service: &AppIdentity,
+            _job_id: &str,
+            _preset: &str,
+        ) -> BotResult<EncodedFile> {
+            Ok(EncodedFile {
+                path: PathBuf::from("x.mp4"),
+                filename: "x.mp4".into(),
+                mime: "video/mp4".into(),
+                bytes: 0,
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct CaptureTransport {
+        sent: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl ChatTransport for CaptureTransport {
+        fn upload_preset(&self) -> String {
+            "discord-10mb".into()
+        }
+
+        async fn send(&self, _room: &str, text: &str, _reply_to: Option<&str>) -> BotResult<String> {
+            self.sent.lock().unwrap().push(text.to_string());
+            Ok("1".into())
+        }
+
+        async fn edit(&self, _room: &str, _message_id: &str, _text: &str) -> BotResult<()> {
+            Ok(())
+        }
+
+        async fn react(&self, _room: &str, _message_id: &str, _key: &str) {}
+
+        async fn fetch_midi(&self, _midi: &MidiRef) -> BotResult<MidiFile> {
+            Ok(MidiFile {
+                name: "s.mid".into(),
+                bytes: vec![1, 2, 3],
+            })
+        }
+
+        async fn send_video(
+            &self,
+            _room: &str,
+            _file: &EncodedFile,
+            _caption: &str,
+            _reply_to: Option<&str>,
+        ) -> BotResult<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn unset_default_role_inherits_and_refreshes_service_user_roles() {
+        let backend = RoleBackend::new(vec!["creator".into()]);
+        let service = AppIdentity {
+            username: "bot".into(),
+            roles: vec!["guest".into()],
+            permissions: BTreeSet::new(),
+            quota: Quota::ZERO,
+        };
+        let core = BotCore::new(
+            backend.clone(),
+            BotPolicy::default(),
+            service,
+            CoreConfig::default(),
+        );
+        let transport = CaptureTransport::default();
+        let event = ChatEvent {
+            platform: Platform::Discord,
+            room: "1".into(),
+            user_id: "2".into(),
+            user_name: "u".into(),
+            direct: false,
+            text: "!ytp voices".into(),
+            event_id: None,
+            reply_to: None,
+            midi: None,
+            role_ids: Vec::new(),
+            guild: Some("9".into()),
+        };
+
+        core.handle_with_prefix(event.clone(), &transport, "/ytp")
+            .await;
+        assert_eq!(
+            backend.seen_roles.lock().unwrap().as_slice(),
+            &[vec!["creator".to_string()]]
+        );
+        let sent = transport.sent.lock().unwrap();
+        assert!(
+            sent[0].contains("/ytp voice <name> to switch (your voice only)"),
+            "{}",
+            sent[0]
+        );
+        drop(sent);
+
+        // Updating service_user roles in app.db takes effect on the next command.
+        *backend.service_roles.lock().unwrap() = vec!["admin".into()];
+        core.handle(event, &transport).await;
+        assert_eq!(
+            backend.seen_roles.lock().unwrap().last().unwrap().as_slice(),
+            &["admin".to_string()]
+        );
+        let sent = transport.sent.lock().unwrap();
+        assert!(
+            sent[1].contains("!ytp voice <name> to switch (your voice only)"),
+            "{}",
+            sent[1]
+        );
+    }
+
+    #[test]
+    fn info_text_formats_slash_and_prefix_examples() {
+        let song = SongInfo {
+            midi_id: "m1".into(),
+            title: "Test".into(),
+            description: "1 part".into(),
+            parts: Vec::new(),
+        };
+        assert!(info_text(&song, "/ytp").contains("/ytp mv parts:lead=yeah kick=boom"));
+        assert!(info_text(&song, "!ytp").contains("!ytp mv lead=yeah kick=boom"));
+    }
 }

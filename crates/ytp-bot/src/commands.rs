@@ -10,7 +10,7 @@
 //! !ytp mv lead=yeah kick=boom max=60      ... with some parts' sounds chosen
 //! !ytp mv octave:bass=+1 mode:lead=tape
 //! !ytp mv info                            what the song is and what it would use
-//! !ytp voices / !ytp voice <name>         list or switch the corpus (admins)
+//! !ytp voices / !ytp voice <name>         list voices, or switch yours (only affects you)
 //! !ytp queue                              how busy it is
 //! !ytp help
 //! ```
@@ -43,16 +43,19 @@ const TONES: &[&str] = &[
     // the Mega Drive's
     "bass", "lead", "organ", "brass", "bell", "piano", "strings", "dist-guitar", "clean-guitar",
     "synth-bass", "square-lead", "reed", "flute", "marimba", "choir", "stab", "md-kick", "md-snare",
-    "md-hat", "md-tom", "md-cymbal", "md-perc",
+    "md-hat", "md-tom", "md-cymbal", "md-perc", "s2-lead", "s2-bass", "s2-chord", "s2-arp",
+    "s3k-lead", "s3k-bass", "s3k-chord", "s3k-rhythm",
     // the NES's
-    "pulse", "pulse-thin", "pulse-full", "triangle", "nes-kick", "nes-snare", "nes-hat", "nes-tom",
-    "nes-cymbal", "nes-perc",
+    "pulse", "pulse-thin", "pulse-full", "triangle", "nes-lead", "nes-bass", "nes-chord", "nes-pad",
+    "nes-arp", "nes-kick", "nes-snare", "nes-hat", "nes-tom",
+    "nes-cymbal", "nes-perc", "smb3-lead", "smb3-bass", "smb3-backup", "smb3-chord", "smb3-snare",
+    "smb3-hat", "smb3-cymbal",
     // the Master System's and the SNES's
     "psg", "psg-soft", "psg-bass", "psg-pluck", "psg-pcm", "brr", "sms-kick", "sms-snare", "sms-hat",
     "sms-tom", "sms-cymbal", "sms-perc",
     // the Game Boy's
     "gb-pulse", "gb-pulse-thin", "gb-pulse-full", "gb-pluck", "gb-wave", "gb-pcm", "gb-kick",
-    "gb-snare", "gb-hat", "gb-tom", "gb-cymbal", "gb-perc",
+    "gb-snare", "gb-hat", "gb-tom", "gb-cymbal", "gb-perc", "rby-lead", "rby-harmony", "rby-bass",
     // the PC's and the C64's
     "opl2", "opl3", "snes", "sb-pcm", "sb16-pcm", "sid-digi", "sid-lead", "sid-bass", "sid-pad",
     "sid-rhythm", "sid-bell", "sid-kick", "sid-snare", "sid-hat", "sid-tom", "sid-cymbal", "sid-perc",
@@ -63,16 +66,22 @@ const CHIPS: &[&str] = &[
     "no",
     "md",
     "md-voice",
+    "md-s2",
+    "md-s3k",
+    "md-sor2",
     "nes",
     "nes-voice",
+    "nes-smb3",
     "sms",
     "sms-voice",
     "snes",
     "snes-voice",
     "gb",
     "gb-voice",
+    "gb-rby",
     "gbc",
     "gbc-voice",
+    "gbc-rby",
     "opl2",
     "opl2-voice",
     "opl3",
@@ -85,45 +94,37 @@ const CHIPS: &[&str] = &[
     "megadrive-voice",
 ];
 const VARY: &[&str] = &["off", "rotate", "random", "ultra"];
-const CHIP_ERROR: &str = "chip is one of off, md, md-voice, nes, nes-voice, \
-sms, sms-voice, snes, snes-voice, gb, gb-voice, gbc, gbc-voice, \
+const CHIP_ERROR: &str = "chip is one of off, md, md-voice, md-s2, md-s3k, md-sor2, \
+nes, nes-voice, nes-smb3, sms, sms-voice, snes, snes-voice, \
+gb, gb-voice, gb-rby, gbc, gbc-voice, gbc-rby, \
 opl2, opl2-voice, opl3, opl3-voice, \
 sid, sid-voice, sid8580, sid8580-voice";
 
 pub const HELP: &str = "\
-{p} say <words>        — a video of the voice saying it (--no-subs to drop the captions)
-{p} mv                 — play the last MIDI file posted here, one tile per instrument
-{p} mv info            — what the song is, and which word each part would use
-{p} mv chip=md         — the whole song on an emulated sound chip, every part of it.
-{p} mv chip=nes          md is four-operator FM, nes is two pulses and a noise
-{p} mv chip=sms          register, sms is three squares and nothing else. All three
-{p} mv chip=snes         throw the voice away -- add -voice to keep it instead,
-{p} mv chip=gb           (gb and gbc share a chip and differ in their screens)
-{p} mv chip=opl2         Doom's instrument bank on an AdLib; opl3 on a Sound Blaster
-{p} mv chip=sid          the C64: sid is the 6581, sid8580 the later chip
-                         played off that machine's own sample channel. snes plays
-                         a General MIDI bank cut down to what a SNES could carry.
-                         The picture goes through the same console's resolution
-                         and colours
-{p} mv lead=yeah kick=boom max=60 octave:bass=+1 tone:bass=bass
-                         vary=rotate|random (several takes of a part's word rather
-                         than one) or vary=ultra (a different word every hit, still
-                         on the note), jitter=on (a hair of level and tuning per hit),
-                         choose a part's word, or tweak it; parts are named by role
-                         (lead, bass, rhythm, chords, kick, snare, hats, toms, cymbals)
-                         or by instrument; tone:<part>= picks what one part is played
-                         by, whatever the chip (sid-bell, pulse, triangle, dac...;
-                         voice leaves the part as recorded); program:<part>= swaps its
-                         General MIDI instrument, which picks the OPL patch
-                         (program:lead=29 is overdriven guitar); a sound can be a word, a noise (*spew*)
-                         or one phoneme cut out of words (/ah/, /s/); max= caps the
-                         length in seconds
-{p} mv balance=off     — leave the parts at their table levels instead of measuring
-                         each one and moving it to where its job wants it
+{p} say <words>        — a video of the voice saying it (--subs on by default, --no-subs drops captions; alias: s)
+{p} mv                 — play the last MIDI file posted here, one tile per instrument (aliases: ytpmv, midi, song)
+{p} mv info            — what the song is, and which word each part would use (aliases: describe, what)
+{p} mv chip=md         — play the whole song on an emulated sound chip (add -voice to keep the voice, or chip=off):
+  • md (md-s2, md-s3k, md-sor2) — Mega Drive 4-op FM (plus Sonic 2, Sonic 3&K, Streets of Rage 2 banks)
+  • nes (nes-smb3)       — NES pulses, triangle & noise (plus SMB3 bank)
+  • sms                  — Master System PSG squares & noise
+  • snes                 — General MIDI bank cut down to what a SNES could carry
+  • gb / gbc (gb-rby, gbc-rby) — Game Boy / Color APU (differ in screen resolution & colours; plus Pokémon RBY bank)
+  • opl2 / opl3          — Doom's AdLib / Sound Blaster FM banks
+  • sid / sid8580        — C64 6581 / 8580 chips
+{p} mv lead=yeah kick=boom max=60
+  • parts: by role (lead, bass, rhythm, chords, kick, snare, hats, toms, cymbals) or instrument;
+    values can be words (_ for spaces), *noises*, /phonemes/, or mute (off/none/-)
+  • per-part keys: octave:<p>=, mode:<p>=perfect|tape|raw, tone:<p>=<tone>, program:<p>=0..127,
+    pan:<p>=, sustain:<p>=note|ring, take:<p>=, transpose:<p>=, volume:<p>=
+  • song options: max=<secs>, vary=off|rotate|random|ultra, jitter=on|off, speed=<n>,
+    transpose=<n>|key=<n>, flip=on|off, flash=on|off, dim=on|off, labels=on|off, balance=on|off
 {p} voices             — the voices available
 {p} voice <name>       — switch your voice (only affects you)
-{p} queue              — how many videos are waiting
-Reply to a MIDI file with {p} mv to use that one instead of the latest.";
+{p} queue              — how many videos are running and waiting (alias: status)
+{p} help               — this message (alias: ?)
+Reply to a MIDI file with {p} mv to use that one instead of the latest.
+In a DM, the {p} prefix is optional and plain text is spoken with say.";
 
 pub fn help_text(prefix: &str) -> String {
     HELP.replace("{p}", prefix)
@@ -274,8 +275,8 @@ fn mv(args: Vec<String>) -> Command {
             continue;
         }
         if let Some((setting, part)) = key.split_once(':') {
-            let setting = setting.to_string();
-            let part = part.to_string();
+            let setting = setting.trim().to_string();
+            let part = part.trim().to_string();
             let Some(conv) = part_conv(&setting) else {
                 cmd.errors.push(format!(
                     "unknown part setting {} (try {})",
@@ -286,9 +287,8 @@ fn mv(args: Vec<String>) -> Command {
             };
             if part.is_empty() {
                 cmd.errors.push(format!(
-                    "unknown part setting {} (try {})",
-                    py_repr(&setting),
-                    PART_KEYS.join(", ")
+                    "{} is missing a part name (use {setting}:<part>=...)",
+                    py_repr(&tok)
                 ));
                 continue;
             }
@@ -444,16 +444,6 @@ fn option_name(key: &str) -> &'static str {
     }
 }
 
-/// The first word of a string, by Python's `\w` notion (letters, digits, `_`).
-fn first_word(s: &str) -> &str {
-    let end = s
-        .char_indices()
-        .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
-        .map(|(i, _)| i)
-        .unwrap_or(s.len());
-    &s[..end]
-}
-
 /// The command in `body`, or `None` when the message is not for the bot.
 ///
 /// `direct` is a one-to-one room: the prefix may be left off, and plain text
@@ -481,10 +471,26 @@ pub fn parse(body: &str, prefix: &str, direct: bool) -> Option<Command> {
     {
         text[prefix.len()..].trim()
     } else if direct {
-        let first = first_word(text).to_lowercase();
+        let first = text
+            .split_once(' ')
+            .map(|(v, _)| v)
+            .unwrap_or(text)
+            .trim()
+            .to_lowercase();
         let is_verb = matches!(
             first.as_str(),
-            "say" | "mv" | "ytpmv" | "voice" | "voices" | "queue" | "help"
+            "say"
+                | "s"
+                | "mv"
+                | "ytpmv"
+                | "midi"
+                | "song"
+                | "voice"
+                | "voices"
+                | "queue"
+                | "status"
+                | "help"
+                | "?"
         );
         if !is_verb {
             return Some(Command {
@@ -634,6 +640,28 @@ mod tests {
             CommandName::Mv
         );
         assert_eq!(
+            parse("s nice cake", DEFAULT_PREFIX, true).unwrap().name,
+            CommandName::Say
+        );
+        assert_eq!(
+            parse("midi lead=yeah", DEFAULT_PREFIX, true).unwrap().name,
+            CommandName::Mv
+        );
+        assert_eq!(
+            parse("song lead=yeah", DEFAULT_PREFIX, true).unwrap().name,
+            CommandName::Mv
+        );
+        assert_eq!(
+            parse("status", DEFAULT_PREFIX, true).unwrap().name,
+            CommandName::Queue
+        );
+        assert_eq!(
+            parse("?", DEFAULT_PREFIX, true).unwrap().name,
+            CommandName::Help
+        );
+        let d_smore = parse("s'more please", DEFAULT_PREFIX, true).unwrap();
+        assert_eq!((d_smore.name, d_smore.text.as_str()), (CommandName::Say, "s'more please"));
+        assert_eq!(
             parse("!rosen say hi", "!rosen", false).unwrap().text,
             "hi"
         );
@@ -714,7 +742,13 @@ mod tests {
             ("opl2", "opl2"),
             ("sid8580", "sid8580"),
             ("gb", "gb"),
+            ("gb-rby", "gb-rby"),
             ("gbc-voice", "gbc-voice"),
+            ("gbc-rby", "gbc-rby"),
+            ("md-s2", "md-s2"),
+            ("md-s3k", "md-s3k"),
+            ("md-sor2", "md-sor2"),
+            ("nes-smb3", "nes-smb3"),
         ] {
             assert_eq!(
                 Value::Object(p(&format!("!ytp mv chip={text}")).unwrap().options),
@@ -775,6 +809,10 @@ mod tests {
 
         let c = p("!ytp mv mode:lead=loud octave:bass=up banana").unwrap();
         assert_eq!(c.errors.len(), 3, "{:?}", c.errors);
+
+        let empty_part = p("!ytp mv octave:=1").unwrap();
+        assert_eq!(empty_part.errors.len(), 1);
+        assert!(empty_part.errors[0].contains("missing a part name"), "{:?}", empty_part.errors);
     }
 
     fn jpart(c: &Command, name: &str) -> Value {

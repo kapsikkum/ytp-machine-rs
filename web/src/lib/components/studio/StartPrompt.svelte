@@ -24,7 +24,7 @@
         save: true
       });
       if (!r.id) throw new Error('the plan was saved without a project id');
-      await goto(`/?project=${r.id}`);
+      await goto(`/studio?project=${r.id}`);
     } catch (e) {
       error = errorText(e);
     } finally {
@@ -66,7 +66,7 @@
   {:else}
     <p class="hint">Creating a project needs generate.ytp and project.write.</p>
     <div class="row">
-      <a class="ghost" href="/ytp">open the Say page</a>
+      <a class="ghost" href="/">open the Say page</a>
       <a class="ghost" href="/ytpmv">make a song</a>
     </div>
   {/if}

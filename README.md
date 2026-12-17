@@ -6,14 +6,14 @@ Requires `ffmpeg` on `PATH` (tested with 8.0.1) or configured via `--ffmpeg <pat
 
 ## Overview & Feature Highlights
 
-- **YTP (`/say`)**: Word-stitching, pronunciation overrides (`pronunciations.csv`), sentence mixing, singing/pitch tracking (TD-PSOLA), channel vocoding, and 11 glitch/effect transforms.
+- **YTP (`/`)**: Word-stitching, pronunciation overrides (`pronunciations.csv`), sentence mixing, singing/pitch tracking (TD-PSOLA), channel vocoding, and 11 glitch/effect transforms.
 - **YTPMV (`/ytpmv`)**:
   - Instant streaming preview (`POST /api/ytpmv/preview-stream`) alongside cached aligned window previews and full-quality export.
   - Classic 16:9 console/video grid layout, oscilloscopes, and retro console screens.
   - Emulated retro sound chips: NES 2A03, Game Boy, SNES S-DSP, Genesis/Mega Drive YM2612 + SN76489, AdLib/OPL2/OPL3, and C64 SID 6581/8580.
   - 5 real Mega Drive game drum kits (**Sonic 2**, **Sonic 3 & Knuckles**, **Streets of Rage 2**, **Thunder Force IV**, **Castlevania: Bloodlines** — 30 patches) plus 7 Mega Drive game FM basses.
   - Live mute/solo/voice switching during playback.
-- **Studio NLE (`/`)**:
+- **Studio NLE (`/studio`)**:
   - Fixed-viewport multi-track timeline editor with snapping, cross-track drag, multi-select, ripple delete, bounded 200-step undo/redo (`Ctrl+Z`, `Ctrl+Shift+Z`, `Ctrl+Y`), and keyboard shortcuts.
   - Interactive Picture-in-Picture (PiP) overlay (`Clip.place` bounding box), YTP effect presets + bypass + copy/paste, and per-note song editing.
   - Integrated **Mini Say**, **Mini YTPMV**, and **Media** side panels plus OS drag-and-drop import.

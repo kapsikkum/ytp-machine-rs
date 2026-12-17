@@ -72,6 +72,12 @@ pub static VOICES: &[Voice] = &[
     Voice { duty: 2, volume: 11, ..v("gb-pulse-full", "a half-width square", Kind::Pulse) },
     Voice { duty: 1, pace: 2, ..v("gb-pluck", "a square that steps down as it plays", Kind::Pulse) },
     Voice { table: &TABLE_BASS, ..v("gb-wave", "the wave channel with a round bass table", Kind::Wave) },
+    // Pokémon Red/Blue flavour, from the games' own channel data
+    // (pret/pokered Pallet Town: duty 2, envelope vol 12 pace 3 on lead,
+    // harmony accents vol 10-13 pace 3, wave bass at full level).
+    Voice { duty: 2, volume: 12, pace: 3, ..v("rby-lead", "Pokémon RB lead: half-width square, envelope stepping down", Kind::Pulse) },
+    Voice { duty: 2, volume: 11, pace: 3, ..v("rby-harmony", "Pokémon RB harmony: half-width square, softer", Kind::Pulse) },
+    Voice { table: &TABLE_TRIANGLE, level: 1, ..v("rby-bass", "Pokémon RB bass: triangle wave channel at full level", Kind::Wave) },
     Voice {
         duty: 2,
         pace: 1,
@@ -359,4 +365,23 @@ pub fn voice_for(role: &str, _program: Option<u8>) -> &'static Voice {
         _ => "gb-pulse",
     };
     voice(name).unwrap()
+}
+
+/// The voice `role` gets under `flavour` ("rby" = Pokémon Red/Blue), or
+/// `None` when this chip has no such flavour. Drums keep the standard kit.
+pub fn voice_for_flavour(flavour: Option<&str>, role: &str, program: Option<u8>) -> Option<&'static Voice> {
+    if flavour != Some("rby") {
+        return None;
+    }
+    let head = role.split(':').next().unwrap_or("");
+    if head == "drums" {
+        return Some(voice_for(role, program));
+    }
+    let name = match head {
+        "bass" => "rby-bass",
+        "lead" => "rby-lead",
+        "chords" | "rhythm" => "rby-harmony",
+        _ => "rby-lead",
+    };
+    voice(name)
 }

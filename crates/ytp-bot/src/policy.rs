@@ -2,8 +2,8 @@
 //!
 //! Allow-lists are per platform. An allowed chat user is mapped to one or more
 //! app roles from `ytp-auth`; a Discord member's role ids can pick specific
-//! roles, and everyone else who is allowed gets the configured default role
-//! (`guest` unless set otherwise).
+//! roles, and everyone else who is allowed gets the configured default role,
+//! or the bot service user's roles when unset (`guest` only if neither is set).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -58,6 +58,14 @@ pub struct DiscordAccess {
     pub users: HashSet<String>,
     /// Discord role id → app role name.
     pub roles: HashMap<String, String>,
+    /// Optional default app role for Discord users with no mapped role.
+    pub default_role: Option<String>,
+}
+
+fn non_empty_role(role: Option<&str>) -> Option<String> {
+    role.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 impl DiscordAccess {
@@ -72,8 +80,14 @@ impl DiscordAccess {
             || self.channels.contains(channel)
     }
 
-    /// The app roles a member's Discord role ids map to, or the default.
-    pub fn roles_for(&self, role_ids: &[String], default_role: &str) -> Vec<String> {
+    /// The app roles a member's Discord role ids map to, or the configured
+    /// default / fallback roles.
+    pub fn roles_for(
+        &self,
+        role_ids: &[String],
+        default_role: Option<&str>,
+        fallback: &[String],
+    ) -> Vec<String> {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         for id in role_ids {
@@ -83,17 +97,25 @@ impl DiscordAccess {
                 }
             }
         }
-        if out.is_empty() && !default_role.is_empty() {
-            out.push(default_role.to_string());
+        if !out.is_empty() {
+            return out;
         }
-        out
+        if let Some(role) = non_empty_role(self.default_role.as_deref())
+            .or_else(|| non_empty_role(default_role))
+        {
+            vec![role]
+        } else if !fallback.is_empty() {
+            fallback.to_vec()
+        } else {
+            vec!["guest".into()]
+        }
     }
 }
 
 /// Everything the core needs to decide who someone is.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BotPolicy {
-    pub default_role: String,
+    pub default_role: Option<String>,
     pub matrix: MatrixAccess,
     pub discord: DiscordAccess,
 }
@@ -111,15 +133,18 @@ impl BotPolicy {
         self.discord.allowed(user, guild, channel)
     }
 
-    pub fn discord_roles(&self, role_ids: &[String]) -> Vec<String> {
-        self.discord.roles_for(role_ids, &self.default_role)
+    pub fn discord_roles(&self, role_ids: &[String], fallback: &[String]) -> Vec<String> {
+        self.discord
+            .roles_for(role_ids, self.default_role.as_deref(), fallback)
     }
 
-    pub fn matrix_roles(&self) -> Vec<String> {
-        if self.default_role.is_empty() {
-            Vec::new()
+    pub fn matrix_roles(&self, fallback: &[String]) -> Vec<String> {
+        if let Some(role) = non_empty_role(self.default_role.as_deref()) {
+            vec![role]
+        } else if !fallback.is_empty() {
+            fallback.to_vec()
         } else {
-            vec![self.default_role.clone()]
+            vec!["guest".into()]
         }
     }
 }
@@ -173,9 +198,43 @@ mod tests {
 
         a.roles.insert("42".into(), "creator".into());
         a.roles.insert("43".into(), "editor".into());
-        assert_eq!(a.roles_for(&["42".into(), "43".into()], "guest"), vec!["creator", "editor"]);
-        assert_eq!(a.roles_for(&["99".into()], "guest"), vec!["guest"]);
-        assert!(a.roles_for(&["99".into()], "").is_empty());
+        let fallback = vec!["creator".into()];
+        assert_eq!(
+            a.roles_for(&["42".into(), "43".into()], Some("guest"), &fallback),
+            vec!["creator", "editor"]
+        );
+        assert_eq!(
+            a.roles_for(&["99".into()], Some("guest"), &fallback),
+            vec!["guest"]
+        );
+        assert_eq!(
+            a.roles_for(&["99".into()], None, &fallback),
+            vec!["creator"]
+        );
+        assert_eq!(
+            a.roles_for(&["99".into()], Some("  "), &[]),
+            vec!["guest"]
+        );
+    }
+
+    #[test]
+    fn unset_default_role_inherits_service_roles_and_discord_override_is_scoped() {
+        let fallback = vec!["creator".to_string()];
+        let mut policy = BotPolicy::default();
+        assert_eq!(policy.matrix_roles(&fallback), vec!["creator"]);
+        assert_eq!(policy.discord_roles(&[], &fallback), vec!["creator"]);
+        assert_eq!(policy.matrix_roles(&[]), vec!["guest"]);
+        assert_eq!(policy.discord_roles(&[], &[]), vec!["guest"]);
+
+        policy.discord.default_role = Some("viewer".into());
+        assert_eq!(policy.matrix_roles(&fallback), vec!["creator"]);
+        assert_eq!(policy.discord_roles(&[], &fallback), vec!["viewer"]);
+
+        policy.discord.roles.insert("42".into(), "admin".into());
+        assert_eq!(
+            policy.discord_roles(&["42".into()], &fallback),
+            vec!["admin"]
+        );
     }
 
     #[test]

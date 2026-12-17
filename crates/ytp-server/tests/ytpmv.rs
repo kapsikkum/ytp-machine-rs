@@ -323,6 +323,24 @@ async fn upload_parts_preview_mix_and_render() {
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", r.body);
     let r = t.post("/api/ytpmv/preview-mix", &admin, json!({ "midi_id": "zzzzzzzzzzzz" })).await;
     assert_eq!(r.status, StatusCode::NOT_FOUND);
+    // Every track muted: a readable 4xx up front, not a dropped stream.
+    let muted: Vec<Value> = settings
+        .iter()
+        .map(|p| {
+            let mut v = p.clone();
+            v["mute"] = json!(true);
+            v
+        })
+        .collect();
+    let r = post_raw(
+        &t,
+        &admin,
+        "/api/ytpmv/preview-stream",
+        json!({ "midi_id": midi_id, "parts": muted, "options": {}, "seconds": 4 }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", String::from_utf8_lossy(&r.body));
+    assert!(String::from_utf8_lossy(&r.body).contains("muted"), "{}", String::from_utf8_lossy(&r.body));
 
     // The render: a job that ends in a video.
     let r = t.post("/api/ytpmv/render", &admin, json!({ "midi_id": midi_id, "parts": settings, "options": { "draft": true, "max_seconds": 4 } })).await;

@@ -675,13 +675,12 @@ fn resolve_settings(data_dir: &Path) -> ResolvedSettings {
     {
         settings.service_user = v.to_string();
     }
-    if let Some(v) = cfg
-        .default_role
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        settings.default_role = v.to_string();
+    if let Some(v) = cfg.default_role.as_deref().map(str::trim) {
+        settings.default_role = if v.is_empty() {
+            None
+        } else {
+            Some(v.to_string())
+        };
     }
     if let Some(v) = cfg.prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         settings.prefix = v.to_string();
@@ -1219,7 +1218,7 @@ async fn build_bots_response(st: &AppState) -> ApiResult<Value> {
         "bots": st.bots.bots_json(),
         "config": {
             "service_user": resolved.settings.service_user,
-            "default_role": resolved.settings.default_role,
+            "default_role": resolved.settings.default_role.as_deref().unwrap_or(""),
             "prefix": resolved.settings.prefix,
             "mv_max_seconds": resolved.settings.mv_max_seconds as f64,
             "public_url": if resolved.settings.public_url.is_empty() {
@@ -1761,7 +1760,7 @@ mod tests {
 
         let s = load_effective_settings(dir.path());
         assert_eq!(s.service_user, "bot_svc");
-        assert_eq!(s.default_role, "creator");
+        assert_eq!(s.default_role.as_deref(), Some("creator"));
         assert_eq!(s.prefix, "!");
         assert_eq!(s.mv_max_seconds, 60);
         assert_eq!(s.public_url, "https://ytp.example.org");
@@ -1789,8 +1788,10 @@ mod tests {
         assert!(d.guilds.contains("222"));
         assert_eq!(d.roles.get("555").map(String::as_str), Some("creator"));
 
-        // Empty secrets preserve existing; clear_* clears; enabled=false disables.
+        // Empty secrets preserve existing; clear_* clears; enabled=false disables;
+        // blank default_role clears to None so it inherits service_user's roles.
         let patch2: BotsConfigPatch = serde_json::from_value(json!({
+            "default_role": "",
             "public_url": null,
             "matrix": {
                 "enabled": false,
@@ -1803,9 +1804,11 @@ mod tests {
         }))
         .unwrap();
         apply_config_patch(&mut cfg, patch2).unwrap();
+        assert_eq!(cfg.default_role, None);
         save_config_file(dir.path(), &cfg).unwrap();
 
         let resolved = resolve_settings(dir.path());
+        assert_eq!(resolved.settings.default_role, None);
         assert_eq!(resolved.settings.public_url, "");
         assert!(resolved.settings.matrix.is_none());
         assert_eq!(resolved.matrix_view.password, "pw1");
@@ -1912,6 +1915,7 @@ mod tests {
         let (sc, body) = send(Method::GET, "/api/admin/bots", Some(&admin_tok), None).await;
         assert_eq!(sc, StatusCode::OK, "{body:?}");
         assert_eq!(body["service_user"], "bot");
+        assert_eq!(body["config"]["default_role"], "");
         assert_eq!(body["service_user_state"]["exists"], false);
         assert_eq!(body["bots"].as_array().unwrap().len(), 2);
         assert_eq!(body["config"]["matrix"]["enabled"], false);
@@ -1952,6 +1956,7 @@ mod tests {
             "/api/admin/bots/config",
             Some(&admin_tok),
             Some(json!({
+                "default_role": "editor",
                 "prefix": "!",
                 "mv_max_seconds": 90.0,
                 "matrix": {
@@ -1964,6 +1969,7 @@ mod tests {
         )
         .await;
         assert_eq!(sc, StatusCode::OK, "{body:?}");
+        assert_eq!(body["config"]["default_role"], "editor");
         assert_eq!(body["config"]["prefix"], "!");
         assert_eq!(body["config"]["mv_max_seconds"], 90.0);
         assert_eq!(body["config"]["matrix"]["enabled"], true);
@@ -1973,6 +1979,20 @@ mod tests {
         assert_eq!(body["bots"][0]["platform"], "matrix");
         assert_eq!(body["bots"][0]["enabled"], true);
         assert_eq!(body["bots"][0]["running"], true);
+
+        // Blank default_role clears back to "" (None) so bots inherit service_user's roles.
+        let (sc, body) = send(
+            Method::PUT,
+            "/api/admin/bots/config",
+            Some(&admin_tok),
+            Some(json!({
+                "default_role": "",
+                "apply": false
+            })),
+        )
+        .await;
+        assert_eq!(sc, StatusCode::OK, "{body:?}");
+        assert_eq!(body["config"]["default_role"], "");
 
         // 5. Stop, restart, invalid platform.
         let (sc, body) = send(
@@ -2015,5 +2035,35 @@ mod tests {
         assert!(audits.iter().any(|a| a.action == "admin.bots.stop"));
         assert!(audits.iter().any(|a| a.action == "admin.bots.restart"));
         assert!(audits.iter().any(|a| a.action == "user.create"));
+    }
+
+    #[tokio::test]
+    async fn unset_default_role_inherits_service_user_roles_from_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = AppState::new(crate::Config::new(dir.path().join("data")))
+            .await
+            .unwrap();
+        st.auth
+            .create_user("bot", "bot-pw-123456", &["creator".to_string()])
+            .await
+            .unwrap();
+
+        let backend = ServerBackend::new(st.clone());
+        let service = backend.service_identity("bot").await.unwrap();
+        assert_eq!(service.roles, vec!["creator"]);
+
+        let mut settings = Settings::default();
+        settings.service_user = "bot".into();
+        let policy = settings.policy();
+        assert_eq!(policy.default_role, None);
+        assert_eq!(policy.matrix_roles(&service.roles), vec!["creator"]);
+        assert_eq!(policy.discord_roles(&[], &service.roles), vec!["creator"]);
+
+        let (perms, _) = backend
+            .grants(&policy.discord_roles(&[], &service.roles))
+            .await
+            .unwrap();
+        assert!(perms.contains(&Permission::GenerateYtpmv));
+        assert!(perms.contains(&Permission::ExportRender));
     }
 }

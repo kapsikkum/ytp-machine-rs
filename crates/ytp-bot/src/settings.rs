@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! YTP_BOT_USER            app account the bot speaks as (default "bot")
-//! YTP_BOT_DEFAULT_ROLE    role for allowed users with no mapping (default "guest")
+//! YTP_BOT_DEFAULT_ROLE    role for allowed users with no mapping (default: service user's roles)
 //! YTP_BOT_PREFIX          command prefix when a platform names none (default "!ytp")
 //! YTP_BOT_MV_MAX_SECONDS  longest song a chat command may make (default 120)
 //! YTP_PUBLIC_URL          public base URL of the web app, for fallback links
@@ -27,7 +27,7 @@
 //! YTP_DISCORD_CHANNELS    comma-separated channel ids
 //! YTP_DISCORD_USERS       comma-separated user ids
 //! YTP_DISCORD_ROLES       role-id=app-role pairs, comma separated
-//! YTP_DISCORD_DEFAULT_ROLE  overrides YTP_BOT_DEFAULT_ROLE
+//! YTP_DISCORD_DEFAULT_ROLE  overrides YTP_BOT_DEFAULT_ROLE for Discord
 //! YTP_DISCORD_PREFIX      default !ytp
 //! YTP_DISCORD_PREFIX_COMMANDS  also answer "!ytp ..." messages (needs the
 //!                         Message Content intent)
@@ -89,6 +89,7 @@ pub struct DiscordSettings {
     pub channels: HashSet<String>,
     pub users: HashSet<String>,
     pub roles: HashMap<String, String>,
+    pub default_role: Option<String>,
 }
 
 impl Default for DiscordSettings {
@@ -104,6 +105,7 @@ impl Default for DiscordSettings {
             channels: HashSet::new(),
             users: HashSet::new(),
             roles: HashMap::new(),
+            default_role: None,
         }
     }
 }
@@ -111,7 +113,7 @@ impl Default for DiscordSettings {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Settings {
     pub service_user: String,
-    pub default_role: String,
+    pub default_role: Option<String>,
     pub prefix: String,
     pub mv_max_seconds: u64,
     pub public_url: String,
@@ -194,7 +196,7 @@ fn sorted_csv(items: &HashSet<String>, empty: &str) -> String {
 impl Settings {
     pub fn from_env() -> Self {
         let prefix = env("YTP_BOT_PREFIX").unwrap_or_else(|| DEFAULT_PREFIX.to_string());
-        let default_role = env("YTP_BOT_DEFAULT_ROLE").unwrap_or_else(|| "guest".into());
+        let default_role = env("YTP_BOT_DEFAULT_ROLE");
         let public_url = env("YTP_PUBLIC_URL")
             .map(|u| u.trim_end_matches('/').to_string())
             .unwrap_or_default();
@@ -254,6 +256,7 @@ impl Settings {
                             .collect()
                     })
                     .unwrap_or_default(),
+                default_role: env("YTP_DISCORD_DEFAULT_ROLE"),
             })
         } else {
             None
@@ -261,7 +264,7 @@ impl Settings {
 
         Settings {
             service_user: env("YTP_BOT_USER").unwrap_or_else(|| "bot".into()),
-            default_role: env("YTP_DISCORD_DEFAULT_ROLE").unwrap_or(default_role),
+            default_role,
             prefix,
             mv_max_seconds: env_fallback("YTP_BOT_MV_MAX_SECONDS", "MATRIX_MV_MAX_SECONDS")
                 .and_then(|v| v.parse::<u64>().ok())
@@ -290,6 +293,7 @@ impl Settings {
                 channels: d.channels.clone(),
                 users: d.users.clone(),
                 roles: d.roles.clone(),
+                default_role: d.default_role.clone(),
             }).unwrap_or_default(),
         }
     }
@@ -304,7 +308,7 @@ impl Settings {
         ));
         lines.push(format!(
             "default_role   {}",
-            if self.default_role.is_empty() { "(unset)" } else { &self.default_role }
+            self.default_role.as_deref().unwrap_or("(unset)")
         ));
         lines.push(format!(
             "prefix         {}",
@@ -392,6 +396,9 @@ impl Settings {
                     "role mappings  {}",
                     if roles.is_empty() { "(none)".into() } else { roles.join(", ") }
                 ));
+                if let Some(role) = d.default_role.as_deref().filter(|r| !r.is_empty()) {
+                    lines.push(format!("discord role   {role}"));
+                }
                 if d.token.is_empty() {
                     lines.push("problem        YTP_DISCORD_TOKEN is not set".into());
                 }
@@ -423,7 +430,7 @@ mod tests {
 
         let mut s = Settings {
             service_user: "bot".into(),
-            default_role: "guest".into(),
+            default_role: Some("guest".into()),
             prefix: "!ytp".into(),
             mv_max_seconds: 120,
             public_url: "https://ytp.example.org".into(),
@@ -453,13 +460,35 @@ mod tests {
 
     #[test]
     fn discord_user_install_defaults_on_and_env_overrides() {
-        for v in ["YTP_DISCORD_TOKEN", "YTP_DISCORD_USER_INSTALL"] {
+        for v in [
+            "YTP_DISCORD_TOKEN",
+            "YTP_DISCORD_USER_INSTALL",
+            "YTP_BOT_DEFAULT_ROLE",
+            "YTP_DISCORD_DEFAULT_ROLE",
+        ] {
             std::env::remove_var(v);
         }
         assert!(DiscordSettings::default().user_install);
 
         std::env::set_var("YTP_DISCORD_TOKEN", "tok");
-        assert!(Settings::from_env().discord.unwrap().user_install);
+        let s = Settings::from_env();
+        assert_eq!(s.default_role, None);
+        let d = s.discord.unwrap();
+        assert!(d.user_install);
+        assert_eq!(d.default_role, None);
+
+        // YTP_DISCORD_DEFAULT_ROLE must stay scoped to Discord and not clobber Matrix.
+        std::env::set_var("YTP_DISCORD_DEFAULT_ROLE", "viewer");
+        let s = Settings::from_env();
+        assert_eq!(s.default_role, None);
+        assert_eq!(s.discord.as_ref().unwrap().default_role.as_deref(), Some("viewer"));
+        let policy = s.policy();
+        assert_eq!(policy.default_role, None);
+        assert_eq!(policy.discord.default_role.as_deref(), Some("viewer"));
+
+        // Empty YTP_BOT_DEFAULT_ROLE stays None.
+        std::env::set_var("YTP_BOT_DEFAULT_ROLE", "  ");
+        assert_eq!(Settings::from_env().default_role, None);
 
         std::env::set_var("YTP_DISCORD_USER_INSTALL", "0");
         assert!(!Settings::from_env().discord.unwrap().user_install);
@@ -467,7 +496,12 @@ mod tests {
         std::env::set_var("YTP_DISCORD_USER_INSTALL", "1");
         assert!(Settings::from_env().discord.unwrap().user_install);
 
-        for v in ["YTP_DISCORD_TOKEN", "YTP_DISCORD_USER_INSTALL"] {
+        for v in [
+            "YTP_DISCORD_TOKEN",
+            "YTP_DISCORD_USER_INSTALL",
+            "YTP_BOT_DEFAULT_ROLE",
+            "YTP_DISCORD_DEFAULT_ROLE",
+        ] {
             std::env::remove_var(v);
         }
     }
