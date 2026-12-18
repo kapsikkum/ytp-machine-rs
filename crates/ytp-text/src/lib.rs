@@ -7,6 +7,7 @@ pub mod cmudict;
 pub mod num2words;
 pub mod phonemes;
 pub mod tokenize;
+pub mod translit;
 pub mod userdict;
 
 pub use phonemes::{
@@ -17,6 +18,7 @@ pub use tokenize::{
     clean_word, effective_fx, tokenize, tokenize_full, tokenize_marked, EffectiveFx, Fx,
     Lexicon, NoLexicon, Note, Token,
 };
+pub use translit::transliterate_text;
 pub use userdict::{try_pronunciation, TryPronunciation, UserDict};
 
 /// Characters Python's `\w` matches (str patterns): letters, digits, `_`.

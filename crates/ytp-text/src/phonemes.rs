@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use regex::Regex;
 
 use crate::cmudict::FnvBuildHasher;
-use crate::{clen, cmudict, cslice, num2words, userdict};
+use crate::{clen, cmudict, cslice, num2words, translit, userdict};
 
 pub type Phones = Vec<String>;
 
@@ -151,28 +151,25 @@ pub(crate) fn letters_to_phones(letters: &str) -> Option<Phones> {
 
 /// Phonemes for digits spoken as a cardinal or ordinal number.
 fn number_to_phones(digits: &str, ordinal: bool) -> Option<Phones> {
-    let n: u128 = digits.parse().ok()?;
-    let spoken = if ordinal {
-        num2words::ordinal(n)
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let words = if ordinal {
+        num2words::ordinal_str(digits)
     } else {
-        num2words::cardinal(n)
+        num2words::cardinal_str(digits)
     };
+    let t = tables();
     let mut out = Vec::new();
-    let mut clean = String::new();
-    for part in spoken.split(|c: char| c.is_whitespace() || c == '-') {
-        clean.clear();
-        for &b in part.as_bytes() {
-            let lc = b.to_ascii_lowercase();
-            if lc.is_ascii_lowercase() {
-                clean.push(lc as char);
+    for w in words {
+        if let Some(p) = t.overrides.get(&w) {
+            out.extend(p.iter().cloned());
+        } else if let Some(raw) = cmudict::get_raw(&w) {
+            for p in raw.split(' ') {
+                out.push(p.to_string());
             }
-        }
-        if clean.is_empty() {
-            continue;
-        }
-        let raw = cmudict::get_raw(&clean)?;
-        for p in raw.split(' ') {
-            out.push(p.to_string());
+        } else {
+            return None;
         }
     }
     (!out.is_empty()).then_some(out)
@@ -657,6 +654,24 @@ fn compute_lower(w: &str) -> Option<Phones> {
     if let Some(r) = resolve_simple(w) {
         return Some(r);
     }
+    if translit::has_non_ascii(w) {
+        let rom = translit::transliterate_text(w);
+        let mut out = Vec::new();
+        for part in rom.split(|c: char| c.is_whitespace() || c == '-') {
+            let ascii: String = part
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '\'')
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if ascii.is_empty() || translit::has_non_ascii(&ascii) {
+                continue;
+            }
+            if let Some(p) = compute_lower(&ascii).or_else(|| guess_phonemes(&ascii)) {
+                out.extend(p);
+            }
+        }
+        return (!out.is_empty()).then_some(out);
+    }
     for cand in americanised(w) {
         if let Some(r) = resolve_simple(&cand) {
             return Some(r);
@@ -799,13 +814,20 @@ const SPELL: &[(&str, &[&str])] = &[
 /// A pronunciation for a word nothing in the dictionary covers: real chunks
 /// first, then letter clusters.
 pub fn guess_phonemes(word: &str) -> Option<Phones> {
-    let w: String = if word.is_ascii() {
-        word.bytes()
+    let source: Cow<'_, str> = if translit::has_non_ascii(word) {
+        Cow::Owned(translit::transliterate_text(word))
+    } else {
+        Cow::Borrowed(word)
+    };
+    let w: String = if source.is_ascii() {
+        source
+            .bytes()
             .filter(|b| b.is_ascii_alphabetic())
             .map(|b| b.to_ascii_lowercase() as char)
             .collect()
     } else {
-        word.to_lowercase()
+        source
+            .to_lowercase()
             .chars()
             .filter(|c| c.is_ascii_lowercase())
             .collect()
@@ -885,4 +907,48 @@ pub fn canonical_phones(word: &str, strict: bool) -> Option<Phones> {
             r
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn big_scale_numbers_have_phonemes() {
+        assert_eq!(
+            word_to_phonemes("0th"),
+            Some(vec![
+                "Z".into(),
+                "IH".into(),
+                "R".into(),
+                "OW".into(),
+                "TH".into()
+            ])
+        );
+        assert!(word_to_phonemes("1000000000000000").is_some());
+        let vig = format!("1{}", "0".repeat(63));
+        assert!(word_to_phonemes(&vig).is_some());
+        assert!(word_to_phonemes(&format!("{vig}th")).is_some());
+        for w in [
+            "quadrillion",
+            "quadrillionth",
+            "decillion",
+            "decillionth",
+            "vigintillion",
+            "vigintillionth",
+            "trillionth",
+            "octillionth",
+        ] {
+            assert!(word_to_phonemes(w).is_some(), "missing phonemes for {w}");
+        }
+    }
+
+    #[test]
+    fn non_ascii_g2p_resolves() {
+        assert!(word_to_phonemes("こんにちは").is_some());
+        assert!(word_to_phonemes("שלום").is_some());
+        assert!(word_to_phonemes("schön").is_some());
+        assert!(guess_phonemes("こんにちは").is_some());
+        assert!(guess_phonemes("שלום").is_some());
+    }
 }

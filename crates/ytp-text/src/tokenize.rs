@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::{json, Value};
 
-use crate::{clen, cmudict, is_word_char, num2words, phonemes};
+use crate::{clen, cmudict, is_word_char, num2words, phonemes, translit};
 
 /// What the tokeniser needs to know about the corpus.
 pub trait Lexicon {
@@ -145,13 +145,10 @@ fn unit_words(phrase: &str) -> Vec<String> {
 }
 
 fn say_number(digits: &str, ordinal: bool) -> Vec<String> {
-    match digits.parse::<u128>() {
-        Ok(n) => split_words(&if ordinal {
-            num2words::ordinal(n)
-        } else {
-            num2words::cardinal(n)
-        }),
-        Err(_) => digits.chars().flat_map(|c| say_number(&c.to_string(), false)).collect(),
+    if ordinal {
+        num2words::ordinal_str(digits)
+    } else {
+        num2words::cardinal_str(digits)
     }
 }
 
@@ -161,8 +158,61 @@ fn is_digits(s: &str) -> bool {
 
 const STRIP: &[char] = &['.', ',', '!', '?', ';', ':', '\'', '"', '(', ')', '[', ']'];
 
+const LAUGH_CHANT_UNITS: [&str; 16] = [
+    "ha", "he", "ho", "hi", "hu", "ja", "la", "na", "da", "ba", "ya", "wa", "ma", "pa", "ra",
+    "ta",
+];
+
+/// Split periodic repeated-syllable text (e.g. `hahahahahahaha` -> `haha haha haha ha`,
+/// `nonononono` -> `no no no no no`, `lolololol` -> `lol lol lol lol`), returning `None`
+/// for known/dictionary words or non-periodic inputs.
+pub fn split_repeated_text(word: &str, lex: &dyn Lexicon) -> Option<Vec<String>> {
+    if word.len() < 6
+        || !word.bytes().all(|b| b.is_ascii_lowercase())
+        || lex.known(word)
+        || cmudict::contains(word)
+    {
+        return None;
+    }
+    let bytes = word.as_bytes();
+    for unit_len in 2..=6 {
+        if bytes.len() < unit_len * 3 {
+            continue;
+        }
+        let unit = &bytes[..unit_len];
+        if unit.iter().all(|&b| b == unit[0]) {
+            continue;
+        }
+        let k = bytes.len() / unit_len;
+        if k < 3 {
+            continue;
+        }
+        let rem = &bytes[k * unit_len..];
+        if !(0..k).all(|i| &bytes[i * unit_len..(i + 1) * unit_len] == unit) {
+            continue;
+        }
+        if !rem.is_empty() && !unit.starts_with(rem) {
+            continue;
+        }
+        let unit_str = std::str::from_utf8(unit).ok()?;
+        if unit_str == "lo" && rem == b"l" {
+            return Some(vec!["lol".to_string(); k.min(8)]);
+        }
+        if unit_len == 2 && k >= 4 && LAUGH_CHANT_UNITS.contains(&unit_str) {
+            let pairs = (k / 2).min(12);
+            let mut out = vec![format!("{unit_str}{unit_str}"); pairs];
+            if k % 2 == 1 && out.len() < 12 {
+                out.push(unit_str.to_string());
+            }
+            return Some(out);
+        }
+        return Some(vec![unit_str.to_string(); k.min(12)]);
+    }
+    None
+}
+
 /// One separator-free token into the words a person would say for it.
-fn expand_atom(atom: &str) -> Vec<String> {
+fn expand_atom(atom: &str, lex: &dyn Lexicon) -> Vec<String> {
     if atom.is_empty() {
         return Vec::new();
     }
@@ -183,10 +233,32 @@ fn expand_atom(atom: &str) -> Vec<String> {
         return suffix;
     }
 
+    let atom_punct_trimmed = atom.trim_matches(&[
+        '。', '！', '？', '、', '，', '；', '：', '「', '」', '『', '』', '（', '）',
+        '“', '”', '‘', '’',
+    ][..]);
+    let raw_atom = clean_word(atom_punct_trimmed, false);
+    if translit::has_non_ascii(atom_punct_trimmed)
+        && !lex.known(&raw_atom)
+        && atom_punct_trimmed
+            .chars()
+            .any(|c| !c.is_ascii() && !matches!(c, '£' | '€'))
+    {
+        let rom = translit::transliterate_text(atom_punct_trimmed);
+        if !translit::has_non_ascii(&rom) {
+            let mut v: Vec<String> = rom
+                .split_whitespace()
+                .flat_map(|piece| expand_token(piece, lex))
+                .collect();
+            v.extend(suffix);
+            return v;
+        }
+    }
+
     if let Some(m) = lazy_re!(r"\A([a-z]+)'(s|re|ve|ll|d|t|m)\z").captures(&atom) {
         atom = format!("{}{}", &m[1], &m[2]);
     }
-    if lazy_re!(r"\A[0-9]{1,3}(?:,[0-9]{3})+\z").is_match(&atom) {
+    if lazy_re!(r"\A[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?(?:st|nd|rd|th|[a-z]+)?\z").is_match(&atom) {
         atom = atom.replace(',', "");
     }
 
@@ -281,6 +353,10 @@ fn expand_atom(atom: &str) -> Vec<String> {
     let stripped: String = atom.chars().filter(|&c| is_word_char(c)).collect();
     if stripped.is_empty() {
         suffix
+    } else if let Some(parts) = split_repeated_text(&stripped, lex) {
+        let mut v = parts;
+        v.extend(suffix);
+        v
     } else {
         let mut v = vec![stripped];
         v.extend(suffix);
@@ -291,6 +367,15 @@ fn expand_atom(atom: &str) -> Vec<String> {
 /// One or more lowercase words for a single input token. What the corpus
 /// actually says wins over the rules.
 pub fn expand_token(token: &str, lex: &dyn Lexicon) -> Vec<String> {
+    if let Some(rest) = token.strip_prefix('-') {
+        if rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            let mut out = vec!["minus".to_string()];
+            for atom in lazy_re!(r"[/\-–—]+").split(rest) {
+                out.extend(expand_atom(atom, lex));
+            }
+            return out;
+        }
+    }
     let raw = clean_word(token, false);
     let has_digit = token.chars().any(|c| c.is_ascii_digit());
     let numeric_punctuation = has_digit
@@ -313,7 +398,7 @@ pub fn expand_token(token: &str, lex: &dyn Lexicon) -> Vec<String> {
     }
     let mut out = Vec::new();
     for atom in lazy_re!(r"[/\-–—]+").split(token) {
-        out.extend(expand_atom(atom));
+        out.extend(expand_atom(atom, lex));
     }
     out
 }
@@ -722,7 +807,7 @@ impl Token {
 }
 
 fn ends_sentence(token: &str) -> bool {
-    lazy_re!(r#"[.!?]["')\]]*\z"#).is_match(token)
+    lazy_re!(r#"[.!?。！？]["'”’」』）\])]*\z"#).is_match(token)
 }
 
 fn split_tokens_preserving_fx(text: &str) -> Vec<&str> {
@@ -835,7 +920,9 @@ pub fn tokenize_full(text: &str, lex: &dyn Lexicon) -> Vec<Token> {
             });
             continue;
         }
-        let stretched = if lex.known(&clean_word(&token, false)) {
+        let clean_tok = clean_word(&token, false);
+        let is_repeated = split_repeated_text(&clean_tok, lex).is_some();
+        let stretched = if lex.known(&clean_tok) || is_repeated {
             None
         } else {
             unstretch(&token, lex)
@@ -923,5 +1010,87 @@ mod tests {
         assert_eq!(toks[1].fx.trim_end, Some(30.0));
         assert_eq!(toks[2].word, "bar");
         assert!(toks[2].fx.skip);
+    }
+
+    #[test]
+    fn repeated_text_splits_without_breaking_real_words() {
+        assert_eq!(
+            tokenize("hahahahahahaha", &NoLexicon),
+            vec!["haha", "haha", "haha", "ha"]
+        );
+        assert_eq!(
+            tokenize("hahahahahah", &NoLexicon),
+            vec!["haha", "haha", "ha"]
+        );
+        assert_eq!(
+            tokenize("nonononono", &NoLexicon),
+            vec!["no", "no", "no", "no", "no"]
+        );
+        assert_eq!(
+            tokenize("lolololol", &NoLexicon),
+            vec!["lol", "lol", "lol", "lol"]
+        );
+        assert_eq!(tokenize("yesyesyes", &NoLexicon), vec!["yes", "yes", "yes"]);
+        assert_eq!(
+            tokenize("bruhbruhbruh", &NoLexicon),
+            vec!["bruh", "bruh", "bruh"]
+        );
+        assert_eq!(tokenize("banana mama papa dada coco", &NoLexicon), vec!["banana", "mama", "papa", "dada", "coco"]);
+
+        let full = tokenize_full("hahahahahahaha!", &NoLexicon);
+        assert_eq!(
+            full.iter().map(|t| t.word.as_str()).collect::<Vec<_>>(),
+            vec!["haha", "haha", "haha", "ha"]
+        );
+        assert!(full.last().unwrap().ends);
+
+        let stretched = tokenize_full("nooooo", &NoLexicon);
+        assert_eq!(stretched.len(), 1);
+        assert_eq!(stretched[0].word, "no");
+        assert!(!stretched[0].stretch.is_empty());
+    }
+
+    #[test]
+    fn negative_comma_and_big_numbers() {
+        assert_eq!(tokenize("-42", &NoLexicon), vec!["minus", "forty", "two"]);
+        assert_eq!(
+            tokenize("-1,000,000", &NoLexicon),
+            vec!["minus", "one", "million"]
+        );
+        assert_eq!(
+            tokenize("-3.14", &NoLexicon),
+            vec!["minus", "three", "point", "one", "four"]
+        );
+        assert_eq!(
+            tokenize("well-known twenty-one", &NoLexicon),
+            vec!["well", "known", "twenty", "one"]
+        );
+        assert_eq!(
+            tokenize("1,000,000.5", &NoLexicon),
+            vec!["one", "million", "point", "five"]
+        );
+        assert_eq!(
+            tokenize("1,000,000th", &NoLexicon),
+            vec!["one", "millionth"]
+        );
+        assert_eq!(
+            tokenize("$1,000.50", &NoLexicon),
+            vec!["one", "thousand", "point", "five", "zero", "dollars"]
+        );
+    }
+
+    #[test]
+    fn multilingual_transliteration_and_cjk_punctuation() {
+        for sample in ["こんにちは", "你好", "שלום", "schön", "teşekkürler"] {
+            let words = tokenize(sample, &NoLexicon);
+            assert!(!words.is_empty(), "empty for {sample}");
+            assert!(
+                words.iter().all(|w| w.is_ascii() && !w.is_empty()),
+                "non-ascii output for {sample}: {words:?}"
+            );
+        }
+        let cjk = tokenize_full("こんにちは。", &NoLexicon);
+        assert!(!cjk.is_empty());
+        assert!(cjk.last().unwrap().ends);
     }
 }

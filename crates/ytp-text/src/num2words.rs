@@ -7,7 +7,16 @@ enum Node {
     List(Vec<Node>),
 }
 
-const HIGH: [(u32, &str); 12] = [
+const HIGH: [(u32, &str); 21] = [
+    (63, "vigintillion"),
+    (60, "novemdecillion"),
+    (57, "octodecillion"),
+    (54, "septendecillion"),
+    (51, "sexdecillion"),
+    (48, "quindecillion"),
+    (45, "quattuordecillion"),
+    (42, "tredecillion"),
+    (39, "duodecillion"),
     (36, "undecillion"),
     (33, "decillion"),
     (30, "nonillion"),
@@ -46,7 +55,9 @@ const LOW: [&str; 17] = [
 fn cards() -> Vec<(u128, String)> {
     let mut v: Vec<(u128, String)> = Vec::new();
     for (exp, name) in HIGH {
-        v.push((10u128.pow(exp), name.to_string()));
+        if let Some(pow) = 10u128.checked_pow(exp) {
+            v.push((pow, name.to_string()));
+        }
     }
     for (n, w) in MID {
         v.push((n, w.to_string()));
@@ -184,6 +195,66 @@ pub fn ordinal(n: u128) -> String {
     words.join(" ")
 }
 
+/// Arbitrary-length cardinal number as lowercase words (up to vigintillion `10^63`,
+/// falling back to digit-by-digit capped at 24 digits above `10^66 - 1`).
+pub fn cardinal_str(digits: &str) -> Vec<String> {
+    let clean: String = digits.chars().filter(|c| c.is_ascii_digit()).collect();
+    let trimmed = clean.trim_start_matches('0');
+    if trimmed.is_empty() {
+        return vec!["zero".to_string()];
+    }
+    let bytes = trimmed.as_bytes();
+    let num_groups = bytes.len().div_ceil(3);
+    if num_groups > HIGH.len() + 1 {
+        return trimmed
+            .bytes()
+            .take(24)
+            .map(|b| LOW[16 - (b - b'0') as usize].to_string())
+            .collect();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    for group_i in 0..num_groups {
+        let end = if group_i == 0 && bytes.len() % 3 != 0 {
+            bytes.len() % 3
+        } else {
+            pos + 3
+        };
+        let chunk_str = std::str::from_utf8(&bytes[pos..end]).unwrap();
+        pos = end;
+        let val: u128 = chunk_str.parse().unwrap();
+        if val == 0 {
+            continue;
+        }
+        let scale_idx = num_groups - 1 - group_i;
+        if scale_idx == 0 && !out.is_empty() && val < 100 {
+            out.push("and".to_string());
+        }
+        let chunk_words = cardinal(val);
+        for w in chunk_words.split(|c: char| c.is_whitespace() || c == '-') {
+            if !w.is_empty() {
+                out.push(w.to_string());
+            }
+        }
+        if scale_idx > 0 {
+            out.push(HIGH[HIGH.len() - scale_idx].1.to_string());
+        }
+    }
+    if out.is_empty() {
+        out.push("zero".to_string());
+    }
+    out
+}
+
+/// Arbitrary-length ordinal number as lowercase words.
+pub fn ordinal_str(digits: &str) -> Vec<String> {
+    let mut words = cardinal_str(digits);
+    if let Some(last) = words.last_mut() {
+        *last = ordinal_word(last);
+    }
+    words
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,5 +269,43 @@ mod tests {
             assert_eq!(cardinal(n), card, "cardinal {n}");
             assert_eq!(ordinal(n), ord, "ordinal {n}");
         }
+    }
+
+    #[test]
+    fn big_cardinals_and_ordinals() {
+        assert_eq!(cardinal_str("0"), vec!["zero"]);
+        assert_eq!(cardinal_str("000"), vec!["zero"]);
+        assert_eq!(ordinal_str("0"), vec!["zeroth"]);
+        assert_eq!(cardinal_str("1000000000000000"), vec!["one", "quadrillion"]);
+        assert_eq!(
+            ordinal_str("1000000000000000"),
+            vec!["one", "quadrillionth"]
+        );
+        assert_eq!(
+            cardinal_str("1000000000000007"),
+            vec!["one", "quadrillion", "and", "seven"]
+        );
+        assert_eq!(
+            ordinal_str("1000000000000007"),
+            vec!["one", "quadrillion", "and", "seventh"]
+        );
+        assert_eq!(
+            cardinal_str("1000000000000000000000000000000000"),
+            vec!["one", "decillion"]
+        );
+        let vig = format!("1{}", "0".repeat(63));
+        assert_eq!(cardinal_str(&vig), vec!["one", "vigintillion"]);
+        assert_eq!(ordinal_str(&vig), vec!["one", "vigintillionth"]);
+
+        let huge = format!("1{}", "0".repeat(66));
+        let huge_words = cardinal_str(&huge);
+        assert_eq!(huge_words.len(), 24);
+        assert_eq!(huge_words[0], "one");
+        assert!(huge_words[1..].iter().all(|w| w == "zero"));
+        let huge_ord = ordinal_str(&huge);
+        assert_eq!(huge_ord.len(), 24);
+        assert_eq!(huge_ord.last().map(String::as_str), Some("zeroth"));
+
+        assert!(cardinal(u128::MAX).contains("undecillion"));
     }
 }
