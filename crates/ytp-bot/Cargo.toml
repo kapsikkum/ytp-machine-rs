@@ -28,7 +28,7 @@ serenity = { version = "0.12", optional = true, default-features = false, featur
     "http",
     "model",
     "cache",
-    "rustls_backend",
+    "native_tls_backend",
 ] }
 poise = { version = "0.7", optional = true }
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "json"] }
