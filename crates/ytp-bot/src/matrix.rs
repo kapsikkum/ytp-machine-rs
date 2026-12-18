@@ -14,9 +14,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use matrix_sdk::authentication::matrix::{MatrixSession, MatrixSessionTokens};
+use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::authentication::SessionTokens;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
+use matrix_sdk::store::RoomLoadSettings;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::member::{MembershipState, StrippedRoomMemberEvent};
 use matrix_sdk::ruma::events::room::message::{
@@ -704,18 +706,21 @@ impl MatrixBot {
             let client = self.new_client().await?;
             client
                 .matrix_auth()
-                .restore_session(MatrixSession {
-                    meta: SessionMeta {
-                        user_id: user_id.clone(),
-                        device_id: saved
-                            .map(|m| m.meta.device_id)
-                            .unwrap_or_else(|| "YTPMACHINE".into()),
+                .restore_session(
+                    MatrixSession {
+                        meta: SessionMeta {
+                            user_id: user_id.clone(),
+                            device_id: saved
+                                .map(|m| m.meta.device_id)
+                                .unwrap_or_else(|| "YTPMACHINE".into()),
+                        },
+                        tokens: SessionTokens {
+                            access_token: s.token.clone(),
+                            refresh_token: None,
+                        },
                     },
-                    tokens: MatrixSessionTokens {
-                        access_token: s.token.clone(),
-                        refresh_token: None,
-                    },
-                })
+                    RoomLoadSettings::All,
+                )
                 .await?;
             self.verify(&client, &user_id).await?;
             tracing::info!(user = %user_id, "matrix: using the configured access token");
@@ -725,7 +730,10 @@ impl MatrixBot {
         if let Some(saved) = self.load_session() {
             if saved.meta.user_id == user_id {
                 let client = self.new_client().await?;
-                client.matrix_auth().restore_session(saved).await?;
+                client
+                    .matrix_auth()
+                    .restore_session(saved, RoomLoadSettings::All)
+                    .await?;
                 match self.verify(&client, &user_id).await {
                     Ok(()) => {
                         tracing::info!(user = %user_id, "matrix: resumed the saved session");
@@ -822,7 +830,12 @@ async fn on_invite(shared: Arc<Shared>, ev: StrippedRoomMemberEvent, room: Room)
             match room.join().await {
                 Ok(()) => {
                     tracing::info!(room = %room_id, invited_by, "joined at an invite");
-                    if room.is_encrypted().await.unwrap_or(false) {
+                    if room
+                        .latest_encryption_state()
+                        .await
+                        .map(|s| s.is_encrypted())
+                        .unwrap_or(false)
+                    {
                         tracing::warn!(room = %room_id, "left: the room is encrypted, and this bot cannot read encrypted rooms");
                         let _ = room.leave().await;
                         return;

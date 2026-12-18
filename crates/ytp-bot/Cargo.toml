@@ -20,7 +20,7 @@ shlex = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
-matrix-sdk = { version = "0.10", optional = true, default-features = false, features = ["rustls-tls"] }
+matrix-sdk = { version = "0.16", optional = true, default-features = false, features = ["rustls-tls"] }
 mime = { version = "0.3", optional = true }
 serenity = { version = "0.12", optional = true, default-features = false, features = [
     "client",

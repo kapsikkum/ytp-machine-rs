@@ -227,7 +227,49 @@ impl AuthStore {
     }
 
     pub async fn from_pool(pool: SqlitePool) -> Result<Self> {
-        sqlx::migrate!("./migrations")
+        #[derive(Debug)]
+        struct EmbeddedMigrations;
+
+        impl<'s> sqlx::migrate::MigrationSource<'s> for EmbeddedMigrations {
+            fn resolve(
+                self,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = std::result::Result<
+                                Vec<sqlx::migrate::Migration>,
+                                Box<dyn std::error::Error + Send + Sync>,
+                            >,
+                        > + Send
+                        + 's,
+                >,
+            > {
+                Box::pin(async {
+                    Ok(vec![
+                        sqlx::migrate::Migration::new(
+                            1,
+                            std::borrow::Cow::Borrowed("auth"),
+                            sqlx::migrate::MigrationType::Simple,
+                            std::borrow::Cow::Borrowed(include_str!("../migrations/0001_auth.sql")),
+                            false,
+                        ),
+                        sqlx::migrate::Migration::new(
+                            10,
+                            std::borrow::Cow::Borrowed("projects"),
+                            sqlx::migrate::MigrationType::Simple,
+                            std::borrow::Cow::Borrowed(include_str!(
+                                "../migrations/0010_projects.sql"
+                            )),
+                            false,
+                        ),
+                    ])
+                })
+            }
+        }
+
+        sqlx::migrate::Migrator::new(EmbeddedMigrations)
+            .await
+            .map_err(Error::internal)?
             .run(&pool)
             .await
             .map_err(Error::internal)?;
